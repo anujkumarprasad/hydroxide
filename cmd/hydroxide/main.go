@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strings"
 
 	"github.com/ProtonMail/go-crypto/openpgp"
 	"github.com/ProtonMail/go-crypto/openpgp/armor"
@@ -163,6 +164,16 @@ func listenAndServeCardDAV(addr string, authManager *auth.Manager, eventsManager
 	return s.ListenAndServe()
 }
 
+func listenAndServeHealth(addr string) error {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("OK\n"))
+	})
+	log.Println("Health server listening on", addr)
+	return http.ListenAndServe(addr, mux)
+}
+
 func isMbox(br *bufio.Reader) (bool, error) {
 	prefix := []byte("From ")
 	b, err := br.Peek(len(prefix))
@@ -216,6 +227,10 @@ Global options:
 		Path to the certificate key to use for incoming connections (Optional)
 	-tls-client-ca /path/to/ca.pem
 		If set, clients must provide a certificate signed by the given CA (Optional)
+	-health-host 127.0.0.1
+		Host for HTTP healthcheck probe, defaults to 127.0.0.1
+	-health-port 8081
+		Port for HTTP healthcheck probe (disabled if empty)
 
 Environment variables:
 	HYDROXIDE_BRIDGE_PASS	Don't prompt for the bridge password, use this variable instead
@@ -237,6 +252,9 @@ func main() {
 	carddavHost := flag.String("carddav-host", "127.0.0.1", "Allowed CardDAV email hostname on which hydroxide listens, defaults to 127.0.0.1")
 	carddavPort := flag.String("carddav-port", "8080", "CardDAV port on which hydroxide listens, defaults to 8080")
 	disableCardDAV := flag.Bool("disable-carddav", false, "Disable CardDAV for hydroxide serve")
+
+	healthHost := flag.String("health-host", "127.0.0.1", "Host for HTTP healthcheck probe, defaults to 127.0.0.1")
+	healthPort := flag.String("health-port", "", "Port for HTTP healthcheck probe (disabled if empty)")
 
 	tlsCert := flag.String("tls-cert", "", "Path to the certificate to use for incoming connections")
 	tlsCertKey := flag.String("tls-key", "", "Path to the certificate key to use for incoming connections")
@@ -295,7 +313,42 @@ func main() {
 
 			a, err = c.Auth(username, loginPassword, authInfo)
 			if err != nil {
-				log.Fatal(err)
+				if apiErr, ok := err.(*protonmail.APIError); ok && apiErr.Code == 9001 {
+					fmt.Fprintln(os.Stderr, "\n=================================================================")
+					fmt.Fprintln(os.Stderr, "⚠️  ProtonMail Security Verification Required (CAPTCHA / Anti-Bot)")
+					fmt.Fprintln(os.Stderr, "=================================================================")
+					token, _ := apiErr.Details["HumanVerificationToken"].(string)
+					methodsStr := "captcha"
+					if rawMethods, ok := apiErr.Details["HumanVerificationMethods"].([]interface{}); ok && len(rawMethods) > 0 {
+						var mList []string
+						for _, m := range rawMethods {
+							if s, ok := m.(string); ok {
+								mList = append(mList, s)
+							}
+						}
+						if len(mList) > 0 {
+							methodsStr = strings.Join(mList, ",")
+						}
+					}
+					if token != "" {
+						fmt.Fprintf(os.Stderr, "Please complete the verification in your browser:\n👉 https://verify.proton.me/?methods=%s&token=%s\n\n", methodsStr, token)
+						fmt.Fprintln(os.Stderr, "1. Open the URL above in your browser.")
+						fmt.Fprintln(os.Stderr, "2. Complete the CAPTCHA until you see 'Verification completed'.")
+						fmt.Fprint(os.Stderr, "3. Press [ENTER] here once completed to continue...")
+						bufio.NewReader(os.Stdin).ReadString('\n')
+
+						fmt.Fprintln(os.Stderr, "\nVerifying and completing login...")
+						a, err = c.AuthWithVerification(username, loginPassword, authInfo, token, "captcha")
+						if err != nil {
+							log.Fatal(err)
+						}
+					} else {
+						fmt.Fprintf(os.Stderr, "Please log into Proton Mail in your web browser from this network to clear the challenge:\n👉 https://mail.proton.me\n\n")
+						log.Fatal(err)
+					}
+				} else {
+					log.Fatal(err)
+				}
 			}
 
 			if a.TwoFactor.Enabled != 0 {
@@ -510,7 +563,7 @@ func main() {
 		authManager := auth.NewManager(newClient)
 		eventsManager := events.NewManager()
 
-		done := make(chan error, 3)
+		done := make(chan error, 4)
 		if !*disableSMTP {
 			go func() {
 				done <- listenAndServeSMTP(smtpAddr, debug, authManager, tlsConfig)
@@ -524,6 +577,12 @@ func main() {
 		if !*disableCardDAV {
 			go func() {
 				done <- listenAndServeCardDAV(carddavAddr, authManager, eventsManager, tlsConfig)
+			}()
+		}
+		if *healthPort != "" {
+			healthAddr := *healthHost + ":" + *healthPort
+			go func() {
+				done <- listenAndServeHealth(healthAddr)
 			}()
 		}
 		log.Fatal(<-done)

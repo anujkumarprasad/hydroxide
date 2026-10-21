@@ -9,6 +9,7 @@ import (
 	"io/ioutil"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ProtonMail/go-crypto/openpgp"
@@ -25,11 +26,23 @@ type resp struct {
 	*RawAPIError
 }
 
+type RawAPIError struct {
+	Message string                 `json:"Error"`
+	Details map[string]interface{} `json:"Details,omitempty"`
+}
+
+type APIError struct {
+	Code    int
+	Message string
+	Details map[string]interface{}
+}
+
 func (r *resp) Err() error {
 	if err := r.RawAPIError; err != nil {
 		return &APIError{
 			Code:    r.Code,
 			Message: err.Message,
+			Details: err.Details,
 		}
 	}
 	return nil
@@ -39,17 +52,28 @@ type maybeError interface {
 	Err() error
 }
 
-type RawAPIError struct {
-	Message string `json:"Error"`
-}
-
-type APIError struct {
-	Code    int
-	Message string
-}
-
 func (err *APIError) Error() string {
-	return fmt.Sprintf("[%v] %v", err.Code, err.Message)
+	msg := fmt.Sprintf("[%v] %v", err.Code, err.Message)
+	if err.Code == 9001 {
+		methodsStr := "captcha"
+		if rawMethods, ok := err.Details["HumanVerificationMethods"].([]interface{}); ok && len(rawMethods) > 0 {
+			var mList []string
+			for _, m := range rawMethods {
+				if s, ok := m.(string); ok {
+					mList = append(mList, s)
+				}
+			}
+			if len(mList) > 0 {
+				methodsStr = strings.Join(mList, ",")
+			}
+		}
+		if token, ok := err.Details["HumanVerificationToken"].(string); ok && token != "" {
+			msg += fmt.Sprintf("\nVerification URL: https://verify.proton.me/?methods=%s&token=%s", methodsStr, token)
+		} else {
+			msg += "\nVerification URL: https://mail.proton.me"
+		}
+	}
+	return msg
 }
 
 type Timestamp int64

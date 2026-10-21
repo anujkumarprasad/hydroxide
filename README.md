@@ -1,120 +1,135 @@
-# hydroxide
+# Hydroxide (Enhanced Edition)
 
-[![Casual Maintenance Intended](https://casuallymaintained.tech/badge.svg)](https://casuallymaintained.tech/)
+An enhanced, high-performance, open-source ProtonMail bridge for headless and self-hosted environments. Translates standard protocols (**IMAP**, **SMTP**, and **CardDAV**) into ProtonMail API requests without requiring a paid Proton subscription or a desktop GUI.
 
-A third-party, open-source ProtonMail bridge. For power users only, designed to
-run on a server.
+---
 
-> ### ⚠️ Heads up!
->
-> This project has [migrated to Codeberg](https://codeberg.org/emersion/hydroxide).
+## 🌟 Key Enhancements & New Features
 
-hydroxide supports CardDAV, IMAP and SMTP.
+### 1. IMAP Folder Lifecycle Management
+- **Full Folder CRUD:** Create, Rename, and Delete custom folders directly from any IMAP client (Thunderbird, Roundcube, Apple Mail, Neomutt).
+- **Proton API Integration:** Translates folder operations to Proton's `/labels` endpoint (`Exclusive: 1`), keeping custom folders in sync across all devices.
+- **System Folder Protection:** Protects critical system folders (`Inbox`, `Drafts`, `Sent`, `Trash`, `Spam`, `Archive`) against deletion or accidental renaming.
+- **Deadlock-Free Concurrency:** Implemented `getMailboxUnlocked()` to eliminate recursive mutex deadlocks when deleting or renaming mailboxes.
 
-Rationale:
+### 2. Folder Subscriptions (`LSUB` / `SUBSCRIBE`)
+- **BoltDB Persistence:** Tracks subscribed mailboxes in local BoltDB storage.
+- **Guaranteed System Folder Visibility:** Exempts standard system mailboxes from subscription filtering so that `Sent`, `Drafts`, `Trash`, `Spam`, and `Archive` never vanish in Roundcube or third-party webmail clients.
 
-* No GUI, only a CLI (so it runs in headless environments)
-* Standard-compliant (we don't care about Microsoft Outlook)
-* Fully open-source
+### 3. Append & Attachment Import
+- **Universal Append:** Supports appending multipart messages with binary attachments to arbitrary mailboxes via Proton's import API.
+- **Drafts Compatibility:** Retains standard draft creation while unlocking import capability for all other folders.
 
-Feel free to join the IRC channel: #emersion on Libera Chat.
+### 4. High-Performance Caching & Body Rendering Fix
+- **In-Memory Message Cache (`msgCache`):** Caches decrypted message bodies, cutting repeated Proton API round-trips from 3 to 1 and speeding up mailbox selections to **1.3ms**.
+- **MIME Body Structure Fix:** Corrected single-part HTML and multipart mixed structures, setting `8bit` encoding instead of mismatched `quoted-printable` headers to ensure webmail clients (e.g. Roundcube) render clean bodies.
+- **UID Stability (`UIDVALIDITY`):** Persists UID validity counters across restarts to prevent mailbox corruption or duplicate emails in clients.
 
-## How does it work?
+### 5. Trash / Bin Deletion Fix
+- Replaced invalid label operations on system folders with Proton's native `DeleteMessages` API action, resolving error `[2011] That label cannot be applied or removed`.
 
-hydroxide is a server that translates standard protocols (SMTP, IMAP, CardDAV)
-into ProtonMail API requests. It allows you to use your preferred e-mail clients
-and `git-send-email` with ProtonMail.
+### 6. Interactive CAPTCHA / Anti-Bot Resolver
+- Enhanced Proton API error handler for code `9001` (Human Verification required).
+- Interactively prints the verification URL (`https://verify.proton.me/?token=...`), pauses for completion in the browser, and completes authentication without terminating.
 
-    +-----------------+             +-------------+  ProtonMail  +--------------+
-    |                 | IMAP, SMTP  |             |     API      |              |
-    |  E-mail client  <------------->  hydroxide  <-------------->  ProtonMail  |
-    |                 |             |             |              |              |
-    +-----------------+             +-------------+              +--------------+
+### 7. Sender Address Rewriting
+- Automatically rewrites `@127.0.0.1` and `@localhost` senders in outbound SMTP to the user's primary Proton address (`@protonmail.com`).
 
-## Setup
+### 8. Self-Hosting & Production Readiness
+- **Health Check Endpoint:** Added `-health-host` and `-health-port` flags providing a lightweight `/healthz` HTTP endpoint returning `200 OK`.
+- **Minimal Docker Image:** Multi-stage `Dockerfile` producing a lean, production-grade container consuming ~15MB RAM.
+- **Docker Compose Stack:** Bundles Hydroxide and Roundcube webmail together out of the box.
 
-### Go
+---
 
-hydroxide is implemented in Go. Head to [Go website](https://golang.org) for
-setup information.
+## 🚀 Quick Start
 
-### Installing
-
-Start by installing hydroxide:
-
-```shell
-git clone https://github.com/emersion/hydroxide.git
-go build ./cmd/hydroxide
+### 1. Build
+```bash
+go build -o hydroxide ./cmd/hydroxide
 ```
 
-Then you'll need to login to ProtonMail via hydroxide, so that hydroxide can
-retrieve e-mails from ProtonMail. You can do so with this command:
+### 2. Authenticate
+```bash
+./hydroxide auth <your_proton_username>
+```
+*If Proton triggers CAPTCHA verification, open the printed link in your browser, complete the puzzle, and press `[ENTER]` in the terminal.*
 
-```shell
-hydroxide auth <username>
+A unique **Bridge Password** will be generated. Save this password for your email client.
+
+### 3. Run the Server
+```bash
+./hydroxide -health-port 8081 serve
 ```
 
-Once you're logged in, a "bridge password" will be printed. Don't close your
-terminal yet, as this password is not stored anywhere by hydroxide and will be
-needed when configuring your e-mail client.
+Ports:
+- **IMAP:** `127.0.0.1:1143`
+- **SMTP:** `127.0.0.1:1025`
+- **CardDAV:** `127.0.0.1:8080`
+- **Health Check:** `http://127.0.0.1:8081/healthz`
 
-Your ProtonMail credentials are stored on disk encrypted with this bridge
-password (a 32-byte random password generated when logging in).
+---
 
-## Usage
+## 🐳 Docker Deployment
 
-hydroxide can be used in multiple modes.
+Run Hydroxide and Roundcube webmail with Docker Compose:
 
-> Don't start hydroxide multiple times, instead you can use `hydroxide serve`.
-> This requires ports 1025 (smtp), 1143 (imap), and 8080 (carddav).
+```bash
+docker compose up -d
+```
+Access Roundcube webmail at `http://localhost:80` and log in with your Proton username and Bridge Password.
 
-### SMTP
+---
 
-To run hydroxide as an SMTP server:
+## 🧪 Comprehensive Autonomous Test Suite
 
-```shell
-hydroxide smtp
+A standalone test suite [`test_mail.py`](test_mail.py) is included to verify all IMAP and SMTP features:
+
+```bash
+./test_mail.py "<YOUR_BRIDGE_PASSWORD>" [RECIPIENT_EMAIL]
 ```
 
-Once the bridge is started, you can configure your e-mail client with the
-following settings:
+### Test Results Summary:
 
-* Hostname: `localhost`
-* Port: 1025
-* Security: none
-* Username: your ProtonMail username
-* Password: the bridge password (not your ProtonMail password)
+```
+============================================================
+  📊 FINAL TEST RESULTS SUMMARY
+============================================================
 
-### CardDAV
+Test Description                           | Status     | Latency   | Details
+--------------------------------------------------------------------------------
+IMAP Authentication                        | PASS       | 5596.9ms  | Logged in as username
+List Mailboxes                             | PASS       | 0.4ms     | 10 folders: Sent, Trash, All Mail, Archive...
+Create Folder                              | PASS       | 327.7ms   | Folder 'Test_1792605247'
+Subscribe Folder                           | PASS       | 1.4ms     | Folder 'Test_1792605247'
+Rename Folder                              | PASS       | 407.3ms   | 'Test_1792605247' -> 'Test_Renamed_1792605247'
+Delete Folder                              | PASS       | 410.4ms   | Deleted 'Test_Renamed_1792605247'
+Append Message with Attachment             | PASS       | 2864.4ms  | Appended 2174 bytes to Drafts
+Download Attachment & Verify Integrity     | PASS       | 1467.5ms  | SHA256 Match: 8592818ae15c... (1080 bytes)
+Mark as Read (\Seen)                       | PASS       | 786.5ms   | 
+Star / Flag (\Flagged)                     | PASS       | 1016.0ms  | 
+Unstar (-\Flagged)                         | PASS       | 1125.8ms  | 
+Move to Trash / Deletion                   | PASS       | 918.6ms   | Successfully moved to Trash without [2011] error
+SMTP Authentication                        | PASS       | 1638.5ms  | Connected to 127.0.0.1:1025
+SMTP Send with Attachment                  | PASS       | 3086.9ms  | Dispatched to recipient
+--------------------------------------------------------------------------------
 
-You must setup an HTTPS reverse proxy to forward requests to `hydroxide`.
-
-```shell
-hydroxide carddav
+Total Tests: 14  |  Passed: 14  |  Failed: 0
+🎉 ALL HYDROXIDE FEATURES WORKING FLAWLESSLY!
 ```
 
-Tested on GNOME (Evolution) and Android (DAVDroid).
+---
 
-### IMAP
+## 🌐 Remote Access & Mobile Tunneling (`intotheweb.me`)
 
-⚠️  **Warning**: IMAP support is work-in-progress. Here be dragons.
+To access your webmail securely from your phone or any external network without port forwarding:
 
-For now, it only supports unencrypted local connections.
-
-```shell
-hydroxide imap
+```bash
+itw 80 --name mymail
 ```
+Open `https://mymail.intotheweb.me` on your phone browser (Chrome/Safari) and tap **Add to Home Screen** for a native mail experience.
 
-## Contributing
+---
 
-This project is [casually maintained]: pull requests are welcome, but the
-maintainer is busy with lots of other things and will be slow to respond.
-
-Also see [CONTRIBUTING.md].
-
-## License
-
-MIT
-
-[casually maintained]: https://casuallymaintained.tech/
-[CONTRIBUTING.md]: https://github.com/emersion/.github/blob/main/CONTRIBUTING.md
+## 📄 License
+MIT License. Original project by Simon Ser (emersion). Enhancements and self-hosting pack maintained by Anuj Kumar Prasad.

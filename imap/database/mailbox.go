@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"time"
 
 	bolt "go.etcd.io/bbolt"
 
@@ -181,7 +182,58 @@ func (mbox *Mailbox) ForEach(f func(seqNum, uid uint32, apiID string) error) err
 	})
 }
 
+func (mbox *Mailbox) UidValidity() (uint32, error) {
+	var validity uint32
+	err := mbox.u.db.Update(func(tx *bolt.Tx) error {
+		b, err := tx.CreateBucketIfNotExists(metadataBucket)
+		if err != nil {
+			return err
+		}
+		key := []byte("uidvalidity_" + mbox.labelID)
+		v := b.Get(key)
+		if v == nil {
+			validity = uint32(time.Now().Unix())
+			if validity == 0 {
+				validity = 1
+			}
+			valBytes := make([]byte, 4)
+			binary.BigEndian.PutUint32(valBytes, validity)
+			return b.Put(key, valBytes)
+		}
+		validity = binary.BigEndian.Uint32(v)
+		return nil
+	})
+	return validity, err
+}
+
+func (mbox *Mailbox) IncrementUidValidity() (uint32, error) {
+	var validity uint32
+	err := mbox.u.db.Update(func(tx *bolt.Tx) error {
+		b, err := tx.CreateBucketIfNotExists(metadataBucket)
+		if err != nil {
+			return err
+		}
+		key := []byte("uidvalidity_" + mbox.labelID)
+		v := b.Get(key)
+		if v != nil {
+			validity = binary.BigEndian.Uint32(v) + 1
+		} else {
+			validity = uint32(time.Now().Unix())
+		}
+		if validity == 0 {
+			validity = 1
+		}
+		valBytes := make([]byte, 4)
+		binary.BigEndian.PutUint32(valBytes, validity)
+		return b.Put(key, valBytes)
+	})
+	return validity, err
+}
+
 func (mbox *Mailbox) Reset() error {
+	if _, err := mbox.IncrementUidValidity(); err != nil {
+		return err
+	}
 	return mbox.u.db.Update(func(tx *bolt.Tx) error {
 		b := tx.Bucket(mailboxesBucket)
 		if b == nil {

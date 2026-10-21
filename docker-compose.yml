@@ -1,0 +1,24 @@
+services:
+  hydroxide:
+    build: .
+    image: hydroxide:latest
+    container_name: hydroxide
+    restart: unless-stopped
+    environment:
+      - HYDROXIDE_BRIDGE_PASS=${HYDROXIDE_BRIDGE_PASS:-}
+    ports:
+      - "127.0.0.1:1025:1025"   # SMTP
+      - "127.0.0.1:1143:1143"   # IMAP
+      - "127.0.0.1:8080:8080"   # CardDAV
+      - "127.0.0.1:8081:8081"   # HTTP Healthcheck
+    volumes:
+      - hydroxide-data:/root/.config/hydroxide
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8081/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  hydroxide-data:

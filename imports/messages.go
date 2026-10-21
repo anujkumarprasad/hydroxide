@@ -12,6 +12,14 @@ import (
 )
 
 func ImportMessage(c *protonmail.Client, r io.Reader) error {
+	return ImportMessageWithLabelAndFlags(c, protonmail.LabelInbox, 1, r)
+}
+
+func ImportMessageWithLabel(c *protonmail.Client, labelID string, r io.Reader) error {
+	return ImportMessageWithLabelAndFlags(c, labelID, 0, r)
+}
+
+func ImportMessageWithLabelAndFlags(c *protonmail.Client, labelID string, unread int, r io.Reader) error {
 	mr, err := mail.CreateReader(r)
 	if err != nil {
 		return err
@@ -62,12 +70,17 @@ func ImportMessage(c *protonmail.Client, r io.Reader) error {
 		return err
 	}
 
+	msgType := protonmail.MessageInbox
+	if labelID == protonmail.LabelSent || labelID == protonmail.LabelAllSent {
+		msgType = protonmail.MessageSent
+	}
+
 	key := "0"
 	metadata := map[string]*protonmail.Message{
 		key: {
-			Unread:    1,
-			LabelIDs:  []string{protonmail.LabelInbox},
-			Type:      protonmail.MessageInbox,
+			Unread:    unread,
+			LabelIDs:  []string{labelID},
+			Type:      msgType,
 			AddressID: importAddr.ID,
 		},
 	}

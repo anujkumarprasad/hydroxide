@@ -90,6 +90,40 @@ func SendMail(c *protonmail.Client, u *protonmail.User, privateKeys openpgp.Enti
 		}
 	}
 	if fromAddr == nil {
+		// Fallback for local webmail clients (like Roundcube) that default domain to 127.0.0.1 or localhost
+		localPart := fromAddrStr
+		if idx := strings.Index(fromAddrStr, "@"); idx != -1 {
+			localPart = fromAddrStr[:idx]
+		}
+		for _, addr := range addrs {
+			addrLocal := addr.Email
+			if idx := strings.Index(addr.Email, "@"); idx != -1 {
+				addrLocal = addr.Email[:idx]
+			}
+			if strings.EqualFold(addrLocal, localPart) {
+				fromAddr = addr
+				rawFrom.Address = addr.Email
+				mr.Header.SetAddressList("From", []*mail.Address{rawFrom})
+				break
+			}
+		}
+		if fromAddr == nil && len(addrs) > 0 {
+			for _, addr := range addrs {
+				if addr.Send == protonmail.AddressSendPrimary {
+					fromAddr = addr
+					rawFrom.Address = addr.Email
+					mr.Header.SetAddressList("From", []*mail.Address{rawFrom})
+					break
+				}
+			}
+			if fromAddr == nil {
+				fromAddr = addrs[0]
+				rawFrom.Address = addrs[0].Email
+				mr.Header.SetAddressList("From", []*mail.Address{rawFrom})
+			}
+		}
+	}
+	if fromAddr == nil {
 		return errors.New("unknown sender address")
 	}
 	if len(fromAddr.Keys) == 0 {

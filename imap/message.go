@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"strings"
 
 	"github.com/ProtonMail/go-crypto/openpgp"
@@ -105,12 +104,9 @@ func splitMIMEType(t string) (string, string) {
 }
 
 func (mbox *mailbox) fetchBodyStructure(msg *protonmail.Message, extended bool) (*imap.BodyStructure, error) {
-	if msg.NumAttachments > 0 {
-		var err error
-		msg, err = mbox.u.c.GetMessage(msg.ID)
-		if err != nil {
-			return nil, err
-		}
+	fullMsg, err := mbox.u.getMessage(msg.ID)
+	if err == nil && fullMsg != nil {
+		msg = fullMsg
 	}
 
 	inlineType := "text"
@@ -118,17 +114,23 @@ func (mbox *mailbox) fetchBodyStructure(msg *protonmail.Message, extended bool) 
 	if msg.MIMEType != "" {
 		inlineType, inlineSubType = splitMIMEType(msg.MIMEType)
 	}
-	parts := []*imap.BodyStructure{
-		&imap.BodyStructure{
-			MIMEType:    inlineType,
-			MIMESubType: inlineSubType,
-			Encoding:    "quoted-printable",
-			Size:        uint32(len(msg.Body)),
-			Extended:    extended,
-			Disposition: "inline",
-		},
+
+	bodyPart := &imap.BodyStructure{
+		MIMEType:    inlineType,
+		MIMESubType: inlineSubType,
+		Params:      map[string]string{"charset": "utf-8"},
+		Encoding:    "8bit",
+		Size:        uint32(len(msg.Body)),
+		Lines:       uint32(strings.Count(msg.Body, "\n") + 1),
+		Extended:    extended,
+		Disposition: "inline",
 	}
 
+	if len(msg.Attachments) == 0 {
+		return bodyPart, nil
+	}
+
+	parts := []*imap.BodyStructure{bodyPart}
 	for _, att := range msg.Attachments {
 		attType, attSubType := splitMIMEType(att.MIMEType)
 		parts = append(parts, &imap.BodyStructure{
@@ -147,13 +149,17 @@ func (mbox *mailbox) fetchBodyStructure(msg *protonmail.Message, extended bool) 
 		MIMEType:    "multipart",
 		MIMESubType: "mixed",
 		Params:      map[string]string{"boundary": msgBoundary(msg)},
-		// TODO: Size
-		Parts:    parts,
-		Extended: extended,
+		Parts:       parts,
+		Extended:    extended,
 	}, nil
 }
 
 func (mbox *mailbox) inlineBody(msg *protonmail.Message) (io.Reader, error) {
+	fullMsg, err := mbox.u.getMessage(msg.ID)
+	if err == nil && fullMsg != nil {
+		msg = fullMsg
+	}
+
 	md, err := msg.Read(mbox.u.privateKeys, nil)
 	if err != nil {
 		return nil, err
@@ -180,12 +186,12 @@ func (mbox *mailbox) attachmentBody(att *protonmail.Attachment) (io.Reader, erro
 
 func inlineHeader(msg *protonmail.Message) message.Header {
 	var h mail.InlineHeader
-	if msg.MIMEType != "" {
-		h.SetContentType(msg.MIMEType, map[string]string{"charset": "utf-8"})
-	} else {
-		log.Println("Sending an inline header without its proper MIME type")
+	mimeType := msg.MIMEType
+	if mimeType == "" {
+		mimeType = "text/html"
 	}
-	h.Set("Content-Transfer-Encoding", "quoted-printable")
+	h.SetContentType(mimeType, map[string]string{"charset": "utf-8"})
+	h.Set("Content-Transfer-Encoding", "8bit")
 	return h.Header
 }
 
@@ -216,10 +222,18 @@ func mailAddressList(addresses []*protonmail.MessageAddress) []*mail.Address {
 }
 
 func messageHeader(msg *protonmail.Message) message.Header {
-	typeParams := map[string]string{"boundary": msgBoundary(msg)}
-
 	var h mail.Header
-	h.SetContentType("multipart/mixed", typeParams)
+	if len(msg.Attachments) > 0 {
+		typeParams := map[string]string{"boundary": msgBoundary(msg)}
+		h.SetContentType("multipart/mixed", typeParams)
+	} else {
+		mimeType := msg.MIMEType
+		if mimeType == "" {
+			mimeType = "text/html"
+		}
+		h.SetContentType(mimeType, map[string]string{"charset": "utf-8"})
+		h.Set("Content-Transfer-Encoding", "8bit")
+	}
 	h.SetDate(msg.Time.Time())
 	h.SetSubject(msg.Subject)
 	h.SetAddressList("From", []*mail.Address{mailAddress(msg.Sender)})
@@ -241,46 +255,71 @@ func messageHeader(msg *protonmail.Message) message.Header {
 }
 
 func (mbox *mailbox) fetchBodySection(msg *protonmail.Message, section *imap.BodySectionName) (imap.Literal, error) {
-	// TODO: section.Peek
-
 	b := new(bytes.Buffer)
 
+	fullMsg, err := mbox.u.getMessage(msg.ID)
+	if err == nil && fullMsg != nil {
+		msg = fullMsg
+	}
+
 	if len(section.Path) == 0 {
-		w, err := message.CreateWriter(b, messageHeader(msg))
-		if err != nil {
-			return nil, err
-		}
-
-		if section.Specifier == imap.TextSpecifier {
-			b.Reset()
-		}
-
-		switch section.Specifier {
-		case imap.EntireSpecifier, imap.TextSpecifier:
-			msg, err := mbox.u.c.GetMessage(msg.ID)
-			if err != nil {
-				return nil, err
-			}
-
-			pw, err := w.CreatePart(inlineHeader(msg))
-			if err != nil {
-				return nil, err
-			}
-			pr, err := mbox.inlineBody(msg)
-			if err != nil {
-				return nil, err
-			}
-			if _, err := io.Copy(pw, pr); err != nil {
-				return nil, err
-			}
-			pw.Close()
-
-			for _, att := range msg.Attachments {
-				pw, err := w.CreatePart(attachmentHeader(att))
+		if len(msg.Attachments) == 0 {
+			h := messageHeader(msg)
+			switch section.Specifier {
+			case imap.HeaderSpecifier:
+				w, err := message.CreateWriter(b, h)
 				if err != nil {
 					return nil, err
 				}
-				pr, err := mbox.attachmentBody(att)
+				w.Close()
+			case imap.TextSpecifier:
+				pr, err := mbox.inlineBody(msg)
+				if err != nil {
+					return nil, err
+				}
+				if _, err := io.Copy(b, pr); err != nil {
+					return nil, err
+				}
+			case imap.EntireSpecifier:
+				w, err := message.CreateWriter(b, h)
+				if err != nil {
+					return nil, err
+				}
+				pr, err := mbox.inlineBody(msg)
+				if err != nil {
+					return nil, err
+				}
+				if _, err := io.Copy(w, pr); err != nil {
+					return nil, err
+				}
+				w.Close()
+			}
+		} else {
+			switch section.Specifier {
+			case imap.HeaderSpecifier:
+				w, err := message.CreateWriter(b, messageHeader(msg))
+				if err != nil {
+					return nil, err
+				}
+				w.Close()
+			case imap.TextSpecifier:
+				pr, err := mbox.inlineBody(msg)
+				if err != nil {
+					return nil, err
+				}
+				if _, err := io.Copy(b, pr); err != nil {
+					return nil, err
+				}
+			case imap.EntireSpecifier:
+				w, err := message.CreateWriter(b, messageHeader(msg))
+				if err != nil {
+					return nil, err
+				}
+				pw, err := w.CreatePart(inlineHeader(msg))
+				if err != nil {
+					return nil, err
+				}
+				pr, err := mbox.inlineBody(msg)
 				if err != nil {
 					return nil, err
 				}
@@ -288,86 +327,74 @@ func (mbox *mailbox) fetchBodySection(msg *protonmail.Message, section *imap.Bod
 					return nil, err
 				}
 				pw.Close()
+
+				for _, att := range msg.Attachments {
+					pw, err := w.CreatePart(attachmentHeader(att))
+					if err != nil {
+						return nil, err
+					}
+					pr, err := mbox.attachmentBody(att)
+					if err != nil {
+						return nil, err
+					}
+					if _, err := io.Copy(pw, pr); err != nil {
+						return nil, err
+					}
+					pw.Close()
+				}
+				w.Close()
 			}
 		}
-
-		w.Close()
 	} else {
-		if len(section.Path) > 1 {
-			return nil, errors.New("invalid body section path length")
-		}
-
-		var h message.Header
-		var getBody func() (io.Reader, error)
-		if part := section.Path[0]; part == 1 {
-			// TODO: only fetch the message if the body is needed
-			// For now we fetch it in all cases because the MIME type is not included
-			// in the cached message, and inlineHeader needs it
-			msg, err := mbox.u.c.GetMessage(msg.ID)
-			if err != nil {
-				return nil, err
-			}
-
-			h = inlineHeader(msg)
-			getBody = func() (io.Reader, error) {
-				return mbox.inlineBody(msg)
+		part := section.Path[0]
+		if part == 1 {
+			switch section.Specifier {
+			case imap.HeaderSpecifier:
+				h := inlineHeader(msg)
+				w, err := message.CreateWriter(b, h)
+				if err != nil {
+					return nil, err
+				}
+				w.Close()
+			case imap.EntireSpecifier, imap.TextSpecifier:
+				pr, err := mbox.inlineBody(msg)
+				if err != nil {
+					return nil, err
+				}
+				if _, err := io.Copy(b, pr); err != nil {
+					return nil, err
+				}
 			}
 		} else {
 			i := part - 2
-			if i >= msg.NumAttachments {
+			if i >= len(msg.Attachments) {
 				return nil, errors.New("invalid attachment section path")
 			}
-
-			msg, err := mbox.u.c.GetMessage(msg.ID)
-			if err != nil {
-				return nil, err
-			}
-
 			att := msg.Attachments[i]
-			h = attachmentHeader(att)
-			getBody = func() (io.Reader, error) {
-				return mbox.attachmentBody(att)
+			switch section.Specifier {
+			case imap.HeaderSpecifier:
+				h := attachmentHeader(att)
+				w, err := message.CreateWriter(b, h)
+				if err != nil {
+					return nil, err
+				}
+				w.Close()
+			case imap.EntireSpecifier, imap.TextSpecifier:
+				pr, err := mbox.attachmentBody(att)
+				if err != nil {
+					return nil, err
+				}
+				if _, err := io.Copy(b, pr); err != nil {
+					return nil, err
+				}
 			}
 		}
-
-		w, err := message.CreateWriter(b, h)
-		if err != nil {
-			return nil, err
-		}
-
-		switch section.Specifier {
-		case imap.TextSpecifier:
-			// The header hasn't been requested. Discard it.
-			b.Reset()
-		case imap.EntireSpecifier:
-			if len(section.Path) > 0 {
-				// When selecting a specific part by index, IMAP servers
-				// return only the text, not the associated MIME header.
-				b.Reset()
-			}
-		}
-
-		// Write the body, if requested
-		switch section.Specifier {
-		case imap.EntireSpecifier, imap.TextSpecifier:
-			r, err := getBody()
-			if err != nil {
-				return nil, err
-			}
-
-			if _, err := io.Copy(w, r); err != nil {
-				return nil, err
-			}
-		}
-
-		w.Close()
 	}
 
 	var l imap.Literal = b
 	if section.Partial != nil {
 		l = bytes.NewReader(section.ExtractPartial(b.Bytes()))
 	}
-
 	return l, nil
 }
 

@@ -110,6 +110,10 @@ func (resp *authResp) auth() *Auth {
 }
 
 func (c *Client) Auth(username, password string, info *AuthInfo) (*Auth, error) {
+	return c.AuthWithVerification(username, password, info, "", "")
+}
+
+func (c *Client) AuthWithVerification(username, password string, info *AuthInfo, verificationToken, verificationType string) (*Auth, error) {
 	if info == nil {
 		var err error
 		if info, err = c.AuthInfo(username); err != nil {
@@ -132,6 +136,14 @@ func (c *Client) Auth(username, password string, info *AuthInfo) (*Auth, error) 
 	req, err := c.newJSONRequest(http.MethodPost, "/auth", reqData)
 	if err != nil {
 		return nil, err
+	}
+
+	if verificationToken != "" {
+		req.Header.Set("X-Pm-Human-Verification-Token", verificationToken)
+		if verificationType == "" {
+			verificationType = "captcha"
+		}
+		req.Header.Set("X-Pm-Human-Verification-Token-Type", verificationType)
 	}
 
 	var respData authResp

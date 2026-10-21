@@ -1,6 +1,7 @@
 package imap
 
 import (
+	"errors"
 	"log"
 	"strings"
 	"sync"
@@ -55,6 +56,40 @@ type user struct {
 	numClients int
 	mailboxes  map[string]*mailbox // indexed by label ID
 	flags      map[string]string   // indexed by label ID
+
+	msgCacheLock sync.Mutex
+	msgCache     map[string]*protonmail.Message
+}
+
+func (u *user) getMessage(apiID string) (*protonmail.Message, error) {
+	u.msgCacheLock.Lock()
+	if msg, ok := u.msgCache[apiID]; ok && msg.Body != "" {
+		u.msgCacheLock.Unlock()
+		return msg, nil
+	}
+	u.msgCacheLock.Unlock()
+
+	msg, err := u.c.GetMessage(apiID)
+	if err != nil {
+		return nil, err
+	}
+
+	u.msgCacheLock.Lock()
+	if u.msgCache == nil {
+		u.msgCache = make(map[string]*protonmail.Message)
+	}
+	if len(u.msgCache) > 500 {
+		for k := range u.msgCache {
+			delete(u.msgCache, k)
+			if len(u.msgCache) <= 250 {
+				break
+			}
+		}
+	}
+	u.msgCache[apiID] = msg
+	u.msgCacheLock.Unlock()
+
+	return msg, nil
 }
 
 func getUser(be *backend, username string, c *protonmail.Client, privateKeys openpgp.EntityList) (*user, error) {
@@ -159,6 +194,7 @@ func (u *user) initMailboxes() error {
 		if err != nil {
 			return err
 		}
+		_ = u.db.SetSubscribed(data.name, true)
 	}
 
 	u.flags = make(map[string]string)
@@ -209,12 +245,29 @@ func (u *user) Username() string {
 	return u.u.Name
 }
 
+func isSystemLabel(labelID string) bool {
+	for _, data := range systemMailboxes {
+		if data.label == labelID {
+			return true
+		}
+	}
+	return false
+}
+
 func (u *user) ListMailboxes(subscribed bool) ([]imapbackend.Mailbox, error) {
 	u.Lock()
 	defer u.Unlock()
 
+	hasSubs, _ := u.db.HasSubscriptions()
+
 	list := make([]imapbackend.Mailbox, 0, len(u.mailboxes))
 	for _, mbox := range u.mailboxes {
+		if subscribed && hasSubs && !isSystemLabel(mbox.label) {
+			isSub, err := u.db.IsSubscribed(mbox.name)
+			if err == nil && !isSub {
+				continue
+			}
+		}
 		list = append(list, mbox)
 	}
 	return list, nil
@@ -226,16 +279,19 @@ func (u *user) getMailboxByLabel(labelID string) *mailbox {
 	return u.mailboxes[labelID]
 }
 
-func (u *user) getMailbox(name string) *mailbox {
-	u.Lock()
-	defer u.Unlock()
-
+func (u *user) getMailboxUnlocked(name string) *mailbox {
 	for _, mbox := range u.mailboxes {
 		if mbox.name == name {
 			return mbox
 		}
 	}
 	return nil
+}
+
+func (u *user) getMailbox(name string) *mailbox {
+	u.Lock()
+	defer u.Unlock()
+	return u.getMailboxUnlocked(name)
 }
 
 func (u *user) GetMailbox(name string) (imapbackend.Mailbox, error) {
@@ -259,15 +315,102 @@ func (u *user) getFlag(name string) string {
 }
 
 func (u *user) CreateMailbox(name string) error {
-	return errNotYetImplemented // TODO
+	u.Lock()
+	for _, m := range u.mailboxes {
+		if strings.EqualFold(m.name, name) {
+			u.Unlock()
+			return errors.New("mailbox already exists")
+		}
+	}
+	client := u.c
+	u.Unlock()
+
+	created, err := client.CreateLabel(&protonmail.Label{
+		Name:      name,
+		Color:     "#7272a7",
+		Display:   1,
+		Type:      protonmail.LabelMessage,
+		Exclusive: 1, // 1 = folder in ProtonMail
+	})
+	if err != nil {
+		return err
+	}
+
+	u.Lock()
+	defer u.Unlock()
+	mbox, err := newMailbox(created.Name, created.ID, nil, u)
+	if err != nil {
+		return err
+	}
+	u.mailboxes[created.ID] = mbox
+	_ = u.db.SetSubscribed(created.Name, true)
+	return nil
 }
 
 func (u *user) DeleteMailbox(name string) error {
-	return errNotYetImplemented // TODO
+	u.Lock()
+	mbox := u.getMailboxUnlocked(name)
+	if mbox == nil {
+		u.Unlock()
+		return imapbackend.ErrNoSuchMailbox
+	}
+	if isSystemLabel(mbox.label) {
+		u.Unlock()
+		return errors.New("cannot delete system mailbox")
+	}
+	labelID := mbox.label
+	client := u.c
+	u.Unlock()
+
+	if err := client.DeleteLabel(labelID); err != nil {
+		return err
+	}
+
+	u.Lock()
+	defer u.Unlock()
+	delete(u.mailboxes, labelID)
+	_ = u.db.SetSubscribed(name, false)
+	_ = u.db.DeleteMailboxBucket(labelID)
+	return nil
 }
 
 func (u *user) RenameMailbox(existingName, newName string) error {
-	return errNotYetImplemented // TODO
+	u.Lock()
+	mbox := u.getMailboxUnlocked(existingName)
+	if mbox == nil {
+		u.Unlock()
+		return imapbackend.ErrNoSuchMailbox
+	}
+	if isSystemLabel(mbox.label) {
+		u.Unlock()
+		return errors.New("cannot rename system mailbox")
+	}
+	for _, m := range u.mailboxes {
+		if strings.EqualFold(m.name, newName) {
+			u.Unlock()
+			return errors.New("a mailbox with the new name already exists")
+		}
+	}
+	labelID := mbox.label
+	client := u.c
+	u.Unlock()
+
+	updated, err := client.UpdateLabel(labelID, &protonmail.Label{
+		Name: newName,
+	})
+	if err != nil {
+		return err
+	}
+
+	u.Lock()
+	defer u.Unlock()
+	isSub, _ := u.db.IsSubscribed(existingName)
+	_ = u.db.SetSubscribed(existingName, false)
+	if isSub {
+		_ = u.db.SetSubscribed(updated.Name, true)
+	}
+	mbox.name = updated.Name
+	return nil
 }
 
 func (u *user) Logout() error {

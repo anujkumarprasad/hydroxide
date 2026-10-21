@@ -337,6 +337,18 @@ func (c *Client) UndeleteMessages(ids []string) error {
 	return c.doMessages("undelete", ids)
 }
 
+func (c *Client) ArchiveMessages(ids []string) error {
+	return c.doMessages("archive", ids)
+}
+
+func (c *Client) SpamMessages(ids []string) error {
+	return c.doMessages("spam", ids)
+}
+
+func (c *Client) InboxMessages(ids []string) error {
+	return c.doMessages("inbox", ids)
+}
+
 func (c *Client) LabelMessages(labelID string, ids []string) error {
 	reqData := struct {
 		LabelID string

@@ -13,8 +13,10 @@ import (
 var ErrNotFound = errors.New("message not found in local database")
 
 var (
-	mailboxesBucket = []byte("mailboxes")
-	messagesBucket  = []byte("messages")
+	mailboxesBucket     = []byte("mailboxes")
+	messagesBucket      = []byte("messages")
+	metadataBucket      = []byte("metadata")
+	subscriptionsBucket = []byte("subscriptions")
 )
 
 func userMessage(b *bolt.Bucket, apiID string) (*protonmail.Message, error) {
@@ -224,6 +226,62 @@ func (u *User) Close() error {
 	return u.db.Close()
 }
 
+func (u *User) SetSubscribed(name string, subscribed bool) error {
+	return u.db.Update(func(tx *bolt.Tx) error {
+		b, err := tx.CreateBucketIfNotExists(subscriptionsBucket)
+		if err != nil {
+			return err
+		}
+		key := []byte(name)
+		if subscribed {
+			return b.Put(key, []byte{1})
+		}
+		return b.Delete(key)
+	})
+}
+
+func (u *User) IsSubscribed(name string) (bool, error) {
+	var subscribed bool
+	err := u.db.View(func(tx *bolt.Tx) error {
+		b := tx.Bucket(subscriptionsBucket)
+		if b == nil {
+			return nil
+		}
+		subscribed = b.Get([]byte(name)) != nil
+		return nil
+	})
+	return subscribed, err
+}
+
+func (u *User) HasSubscriptions() (bool, error) {
+	var has bool
+	err := u.db.View(func(tx *bolt.Tx) error {
+		b := tx.Bucket(subscriptionsBucket)
+		if b == nil {
+			return nil
+		}
+		c := b.Cursor()
+		k, _ := c.First()
+		has = k != nil
+		return nil
+	})
+	return has, err
+}
+
+func (u *User) DeleteMailboxBucket(labelID string) error {
+	return u.db.Update(func(tx *bolt.Tx) error {
+		mailboxes := tx.Bucket(mailboxesBucket)
+		if mailboxes != nil {
+			_ = mailboxes.DeleteBucket([]byte(labelID))
+		}
+		meta := tx.Bucket(metadataBucket)
+		if meta != nil {
+			_ = meta.Delete([]byte("uidvalidity_" + labelID))
+		}
+		return nil
+	})
+}
+
 func Open(filename string) (*User, error) {
 	p, err := config.Path(filename)
 	if err != nil {
@@ -237,3 +295,4 @@ func Open(filename string) (*User, error) {
 
 	return &User{db}, nil
 }
+

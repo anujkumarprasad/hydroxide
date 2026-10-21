@@ -1,7 +1,6 @@
 package imap
 
 import (
-	"errors"
 	"log"
 	"strings"
 	"sync"
@@ -11,6 +10,7 @@ import (
 	imapbackend "github.com/emersion/go-imap/backend"
 
 	"github.com/emersion/hydroxide/imap/database"
+	"github.com/emersion/hydroxide/imports"
 	"github.com/emersion/hydroxide/protonmail"
 )
 
@@ -88,7 +88,11 @@ func (mbox *mailbox) Status(items []imap.StatusItem) (*imap.MailboxStatus, error
 			}
 			status.UidNext = uidNext
 		case imap.StatusUidValidity:
-			status.UidValidity = 1
+			uidValidity, err := mbox.db.UidValidity()
+			if err != nil {
+				return nil, err
+			}
+			status.UidValidity = uidValidity
 		case imap.StatusRecent:
 			status.Recent = 0
 		case imap.StatusUnseen:
@@ -100,7 +104,7 @@ func (mbox *mailbox) Status(items []imap.StatusItem) (*imap.MailboxStatus, error
 }
 
 func (mbox *mailbox) SetSubscribed(subscribed bool) error {
-	return errNotYetImplemented // TODO
+	return mbox.u.db.SetSubscribed(mbox.name, subscribed)
 }
 
 func (mbox *mailbox) Check() error {
@@ -436,17 +440,26 @@ func (mbox *mailbox) SearchMessages(isUID bool, c *imap.SearchCriteria) ([]uint3
 }
 
 func (mbox *mailbox) CreateMessage(flags []string, date time.Time, body imap.Literal) error {
-	if mbox.label != protonmail.LabelDraft {
-		return errors.New("cannot create messages outside the Drafts mailbox")
-	}
-
 	if err := mbox.init(); err != nil {
 		return err
 	}
 
-	_, err := createMessage(mbox.u.c, mbox.u.u, mbox.u.privateKeys, mbox.u.addrs, body)
-	if err != nil {
-		return err
+	if mbox.label == protonmail.LabelDraft {
+		_, err := createMessage(mbox.u.c, mbox.u.u, mbox.u.privateKeys, mbox.u.addrs, body)
+		if err != nil {
+			return err
+		}
+	} else {
+		unread := 1
+		for _, f := range flags {
+			if f == imap.SeenFlag {
+				unread = 0
+				break
+			}
+		}
+		if err := imports.ImportMessageWithLabelAndFlags(mbox.u.c, mbox.label, unread, body); err != nil {
+			return err
+		}
 	}
 
 	return mbox.Poll()
@@ -538,15 +551,39 @@ func (mbox *mailbox) CopyMessages(uid bool, seqSet *imap.SeqSet, destName string
 	if err != nil {
 		return err
 	}
+	if len(apiIDs) == 0 {
+		return nil
+	}
 
 	dest := mbox.u.getMailbox(destName)
 	if dest == nil {
 		return imapbackend.ErrNoSuchMailbox
 	}
 
-	if err := mbox.u.c.LabelMessages(dest.label, apiIDs); err != nil {
-		return err
+	c := mbox.u.c
+	switch dest.label {
+	case protonmail.LabelTrash:
+		if err := c.DeleteMessages(apiIDs); err != nil {
+			return err
+		}
+	case protonmail.LabelSpam:
+		if err := c.SpamMessages(apiIDs); err != nil {
+			return err
+		}
+	case protonmail.LabelArchive:
+		if err := c.ArchiveMessages(apiIDs); err != nil {
+			return err
+		}
+	case protonmail.LabelInbox:
+		if err := c.InboxMessages(apiIDs); err != nil {
+			return err
+		}
+	default:
+		if err := c.LabelMessages(dest.label, apiIDs); err != nil {
+			return err
+		}
 	}
+
 	return mbox.Poll()
 }
 
@@ -559,18 +596,51 @@ func (mbox *mailbox) MoveMessages(uid bool, seqSet *imap.SeqSet, destName string
 	if err != nil {
 		return err
 	}
+	if len(apiIDs) == 0 {
+		return nil
+	}
 
 	dest := mbox.u.getMailbox(destName)
 	if dest == nil {
 		return imapbackend.ErrNoSuchMailbox
 	}
 
-	if err := mbox.u.c.LabelMessages(dest.label, apiIDs); err != nil {
-		return err
+	c := mbox.u.c
+
+	switch dest.label {
+	case protonmail.LabelTrash:
+		if err := c.DeleteMessages(apiIDs); err != nil {
+			return err
+		}
+	case protonmail.LabelSpam:
+		if err := c.SpamMessages(apiIDs); err != nil {
+			return err
+		}
+	case protonmail.LabelArchive:
+		if err := c.ArchiveMessages(apiIDs); err != nil {
+			return err
+		}
+	case protonmail.LabelInbox:
+		if mbox.label == protonmail.LabelTrash {
+			if err := c.UndeleteMessages(apiIDs); err != nil {
+				return err
+			}
+		} else {
+			if err := c.InboxMessages(apiIDs); err != nil {
+				return err
+			}
+		}
+	default:
+		if err := c.LabelMessages(dest.label, apiIDs); err != nil {
+			return err
+		}
+		if !isSystemLabel(mbox.label) {
+			if err := c.UnlabelMessages(mbox.label, apiIDs); err != nil {
+				return err
+			}
+		}
 	}
-	if err := mbox.u.c.UnlabelMessages(mbox.label, apiIDs); err != nil {
-		return err
-	}
+
 	return mbox.Poll()
 }
 
