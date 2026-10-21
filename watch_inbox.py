@@ -63,7 +63,11 @@ def watch_inbox(password):
         mail.logout()
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("Usage: python3 watch_inbox.py <BRIDGE_PASSWORD>")
-        sys.exit(1)
-    watch_inbox(sys.argv[1])
+    import os, getpass
+    if len(sys.argv) > 1:
+        pwd = sys.argv[1]
+    elif os.environ.get("BRIDGE_PASS"):
+        pwd = os.environ.get("BRIDGE_PASS")
+    else:
+        pwd = getpass.getpass("Enter Bridge Password: ")
+    watch_inbox(pwd)
