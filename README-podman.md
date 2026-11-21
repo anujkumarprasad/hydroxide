@@ -1,0 +1,196 @@
+# Hydroxide + Roundcube with Podman
+
+A simple, copy-paste guide for running the Hydroxide ProtonMail bridge and the Roundcube webmail UI with **Podman** (no Docker, no `podman compose` provider needed).
+
+Hydroxide translates standard protocols into ProtonMail API calls:
+
+| Service | Address (local only) |
+| --- | --- |
+| Roundcube webmail | http://127.0.0.1:8000 |
+| IMAP | 127.0.0.1:1143 |
+| SMTP | 127.0.0.1:1025 |
+| CardDAV | 127.0.0.1:8080 |
+| Health check | http://127.0.0.1:8081/healthz |
+
+---
+
+## 1. Start what is already installed
+
+If the pod and containers already exist (they were stopped at the time this guide was written):
+
+```bash
+podman pod start mail-pod
+podman pod ps
+podman ps --filter pod=mail-pod
+```
+
+Expected: `mail-pod` is **Running**, with `hydroxide` (healthy) and `roundcube` (Up).
+
+Then open **http://127.0.0.1:8000**.
+
+---
+
+## 2. First-time setup (from scratch)
+
+Only needed if you removed the pod/containers. Run these from the repository directory.
+
+### 2.1 Build the Hydroxide image
+
+```bash
+podman build -t hydroxide:latest .
+```
+
+### 2.2 Create the pod (owns the ports)
+
+All containers in a pod share one network namespace, so Roundcube can reach Hydroxide at `127.0.0.1`.
+
+```bash
+podman pod create --name mail-pod --restart unless-stopped \
+  -p 127.0.0.1:1025:1025 -p 127.0.0.1:1143:1143 \
+  -p 127.0.0.1:8080:8080 -p 127.0.0.1:8081:8081 \
+  -p 127.0.0.1:8000:80
+```
+
+### 2.3 Start Hydroxide
+
+```bash
+podman volume create hydroxide-data
+
+podman run -d --name hydroxide --pod mail-pod \
+  -e HYDROXIDE_BRIDGE_PASS="${HYDROXIDE_BRIDGE_PASS:-}" \
+  -v hydroxide-data:/root/.config/hydroxide \
+  --health-cmd 'wget -qO- http://127.0.0.1:8081/healthz' \
+  --health-interval 30s --health-timeout 5s --health-retries 3 --health-start-period 5s \
+  hydroxide:latest
+```
+
+### 2.4 Start Roundcube
+
+```bash
+podman volume create roundcube-db
+podman volume create roundcube-config
+
+# Map Roundcube's default "Junk" folder to Proton's "Spam" folder
+podman run --rm -i -v roundcube-config:/cfg alpine:3.21 \
+  sh -c 'cat > /cfg/10-hydroxide.php' <<'PHP'
+<?php
+$config["junk_mbox"] = "Spam";
+PHP
+
+podman run -d --name roundcube --pod mail-pod \
+  -e ROUNDCUBEMAIL_DEFAULT_HOST=127.0.0.1 \
+  -e ROUNDCUBEMAIL_DEFAULT_PORT=1143 \
+  -e ROUNDCUBEMAIL_SMTP_SERVER=127.0.0.1 \
+  -e ROUNDCUBEMAIL_SMTP_PORT=1025 \
+  -v roundcube-db:/var/roundcube/db \
+  -v roundcube-config:/var/roundcube/config \
+  roundcube/roundcubemail:latest
+```
+
+Roundcube uses the IMAP username and password for SMTP automatically (`smtp_user = %u`, `smtp_pass = %p`), so no extra mail config is required.
+
+---
+
+## 3. Log in to your Proton account
+
+Hydroxide needs a one-time login. This stores an encrypted auth cache in the `hydroxide-data` volume.
+
+```bash
+podman exec -it hydroxide hydroxide auth <your_proton_username>
+```
+
+- Enter your Proton account password.
+- If Proton asks for human verification, open the printed URL in a browser, solve it, then press **Enter** here.
+- A **Bridge password** is printed. Save it.
+
+Now open http://127.0.0.1:8000 and log in with:
+
+- **Username:** your Proton username (or full email address)
+- **Password:** the **bridge password** — *not* your Proton account password
+
+Check the login state any time with:
+
+```bash
+podman exec hydroxide hydroxide status
+```
+
+---
+
+## 4. Everyday commands
+
+```bash
+# Live logs
+podman logs -f hydroxide
+podman logs -f roundcube
+
+# Status
+podman pod ps
+podman ps --filter pod=mail-pod
+curl -s http://127.0.0.1:8081/healthz
+
+# Stop / start the whole stack (data is preserved)
+podman pod stop mail-pod
+podman pod start mail-pod
+
+# Stop every running Podman container
+podman ps -aq | xargs -r podman stop
+```
+
+To remove the containers but keep all data:
+
+```bash
+podman pod rm mail-pod
+```
+
+To also delete the data:
+
+```bash
+podman volume rm hydroxide-data roundcube-db roundcube-config
+```
+
+---
+
+## 5. Troubleshooting
+
+**`podman compose` says "looking up compose provider failed"**
+This machine has no `docker-compose`/`podman-compose` installed. Use the native `podman` commands above — the repo's `docker-compose.yml` is not required.
+
+**Roundcube shows "Authentication failed"**
+Run the auth step in section 3 and use the generated bridge password. `podman exec hydroxide hydroxide status` should list your username.
+
+**Roundcube cannot connect to IMAP/SMTP**
+Both containers must be in the same pod. Check with `podman ps --filter pod=mail-pod` and verify the config:
+
+```bash
+podman exec roundcube sh -c 'grep -E "imap_host|smtp_host" /var/www/html/config/config.docker.inc.php'
+```
+
+**Port already in use**
+Check what is holding a port, then stop it (for example a leftover `mitmweb` container using 8080/8081):
+
+```bash
+ss -ltnp | grep -E ':(8000|8080|8081|1025|1143)\b'
+podman ps -a
+```
+
+**Need remote/mobile access**
+All ports are bound to `127.0.0.1` for safety. Put a reverse proxy in front, or use the tunnel from the project README with the correct port:
+
+```bash
+itw 8000 --name mymail
+```
+
+**What is `localhost/podman-pause:5.4.2-...`?**
+It is Podman's tiny auto-generated infra ("pause") container image. It holds the pod's shared network namespace and does nothing else. Do not remove it manually; Podman manages it with the pod.
+
+---
+
+## 6. Data locations
+
+| Volume | Contents |
+| --- | --- |
+| `hydroxide-data` | Encrypted Proton auth cache, BoltDB state, UID validity |
+| `roundcube-db` | Roundcube SQLite database (sessions, contacts, settings) |
+| `roundcube-config` | Custom Roundcube config (`junk_mbox = Spam`) |
+
+Inspect with `podman volume inspect <name>`.
