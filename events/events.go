@@ -14,9 +14,10 @@ type Receiver struct {
 	c *protonmail.Client
 
 	locker   sync.Mutex
-	channels []chan<- *protonmail.Event
+	channels map[chan<- *protonmail.Event]<-chan struct{}
 
 	poll chan struct{}
+	stop chan struct{}
 }
 
 func (r *Receiver) receiveEvents() {
@@ -25,92 +26,98 @@ func (r *Receiver) receiveEvents() {
 
 	var last string
 	for {
+		select {
+		case <-r.stop:
+			return
+		case <-r.c.Context.Done():
+			return
+		default:
+		}
 		event, err := r.c.GetEvent(last)
 		if err != nil {
-			log.Println("cannot receive event:", err)
-			select {
-			case <-t.C:
-			case <-r.poll:
+			if r.c.Context.Err() == nil {
+				log.Println("cannot receive event:", err)
 			}
-			continue
+		} else {
+			last = event.ID
+			r.locker.Lock()
+			for ch, done := range r.channels {
+				select {
+				case ch <- event:
+				case <-done:
+				case <-r.c.Context.Done():
+				}
+			}
+			r.locker.Unlock()
 		}
-		last = event.ID
-
-		r.locker.Lock()
-		n := len(r.channels)
-		for _, ch := range r.channels {
-			ch <- event
-		}
-		r.locker.Unlock()
-
-		if n == 0 {
-			break
-		}
-
 		select {
 		case <-t.C:
 		case <-r.poll:
+		case <-r.stop:
+			return
+		case <-r.c.Context.Done():
+			return
 		}
 	}
 }
 
 func (r *Receiver) Poll() {
-	r.poll <- struct{}{}
+	select {
+	case r.poll <- struct{}{}:
+	default:
+	}
 }
 
 type Manager struct {
-	receivers map[string]*Receiver
+	receivers map[*protonmail.Client]*Receiver
 	locker    sync.Mutex
 }
 
 func NewManager() *Manager {
 	return &Manager{
-		receivers: make(map[string]*Receiver),
+		receivers: make(map[*protonmail.Client]*Receiver),
 	}
 }
 
-func (m *Manager) Register(c *protonmail.Client, username string, ch chan<- *protonmail.Event, done <-chan struct{}) *Receiver {
+func (m *Manager) Register(c *protonmail.Client, ch chan<- *protonmail.Event, done <-chan struct{}) *Receiver {
 	m.locker.Lock()
 	defer m.locker.Unlock()
 
-	r, ok := m.receivers[username]
+	r, ok := m.receivers[c]
 	if ok {
 		r.locker.Lock()
-		r.channels = append(r.channels, ch)
+		r.channels[ch] = done
 		r.locker.Unlock()
 	} else {
 		r = &Receiver{
 			c:        c,
-			channels: []chan<- *protonmail.Event{ch},
-			poll:     make(chan struct{}),
+			channels: map[chan<- *protonmail.Event]<-chan struct{}{ch: done},
+			poll:     make(chan struct{}, 1),
+			stop:     make(chan struct{}),
 		}
-
-		go func() {
-			r.receiveEvents()
-
-			m.locker.Lock()
-			delete(m.receivers, username)
-			m.locker.Unlock()
-		}()
-
-		m.receivers[username] = r
+		m.receivers[c] = r
+		go r.receiveEvents()
 	}
 
-	if done != nil {
-		go func() {
-			<-done
+	go func() {
+		select {
+		case <-done:
+		case <-c.Context.Done():
+		}
+		r.locker.Lock()
+		delete(r.channels, ch)
+		close(ch)
+		r.locker.Unlock()
 
-			r.locker.Lock()
-			for i, c := range r.channels {
-				if c == ch {
-					r.channels = append(r.channels[:i], r.channels[i+1:]...)
-				}
-			}
-			r.locker.Unlock()
-
-			close(ch)
-		}()
-	}
+		m.locker.Lock()
+		defer m.locker.Unlock()
+		r.locker.Lock()
+		defer r.locker.Unlock()
+		if len(r.channels) == 0 && m.receivers[c] == r {
+			delete(m.receivers, c)
+			close(r.stop)
+		}
+	}()
 
 	return r
 }

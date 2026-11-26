@@ -3,6 +3,7 @@ package protonmail
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ProtonMail/go-crypto/openpgp"
@@ -90,21 +92,48 @@ type Client struct {
 
 	HTTPClient *http.Client
 	ReAuth     func() error
+	// Context is set before use and can cancel all requests for a bridge login.
+	Context context.Context
 
+	authMu      sync.RWMutex
+	refreshMu   sync.Mutex
 	uid         string
 	accessToken string
 	keyRing     openpgp.EntityList
 }
 
 func (c *Client) setRequestAuthorization(req *http.Request) {
+	c.authMu.RLock()
+	defer c.authMu.RUnlock()
 	if c.uid != "" && c.accessToken != "" {
 		req.Header.Set("X-Pm-Uid", c.uid)
 		req.Header.Set("Authorization", "Bearer "+c.accessToken)
+	} else {
+		req.Header.Del("X-Pm-Uid")
+		req.Header.Del("Authorization")
 	}
 }
 
+func (c *Client) setAuthorization(uid, token string) {
+	c.authMu.Lock()
+	c.uid, c.accessToken = uid, token
+	c.authMu.Unlock()
+}
+
+// CopyAuthorization installs credentials obtained with a separate refresh client.
+func (c *Client) CopyAuthorization(other *Client) {
+	other.authMu.RLock()
+	uid, token := other.uid, other.accessToken
+	other.authMu.RUnlock()
+	c.setAuthorization(uid, token)
+}
+
 func (c *Client) newRequest(method, path string, body io.Reader) (*http.Request, error) {
-	req, err := http.NewRequest(method, c.RootURL+path, body)
+	ctx := c.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.RootURL+path, body)
 	if err != nil {
 		return nil, err
 	}
@@ -156,15 +185,21 @@ func (c *Client) do(req *http.Request) (*http.Response, error) {
 	}
 
 	// Check if access token has expired
-	_, hasAuth := req.Header["Authorization"]
+	previousAuth := req.Header.Get("Authorization")
 	canRetry := req.Body == nil || req.GetBody != nil
-	if resp.StatusCode == http.StatusUnauthorized && hasAuth && c.ReAuth != nil && canRetry {
+	if resp.StatusCode == http.StatusUnauthorized && previousAuth != "" && c.ReAuth != nil && canRetry {
 		resp.Body.Close()
-		c.accessToken = ""
-		if err := c.ReAuth(); err != nil {
-			return resp, err
+		c.refreshMu.Lock()
+		c.setRequestAuthorization(req)
+		var err error
+		if req.Header.Get("Authorization") == previousAuth {
+			err = c.ReAuth()
+			c.setRequestAuthorization(req)
 		}
-		c.setRequestAuthorization(req) // Access token has changed
+		c.refreshMu.Unlock()
+		if err != nil {
+			return nil, err
+		}
 		if req.Body != nil {
 			body, err := req.GetBody()
 			if err != nil {
@@ -172,7 +207,7 @@ func (c *Client) do(req *http.Request) (*http.Response, error) {
 			}
 			req.Body = body
 		}
-		return c.do(req)
+		return httpClient.Do(req)
 	}
 
 	return resp, nil

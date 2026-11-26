@@ -48,7 +48,7 @@ type user struct {
 	db             *database.User
 	eventsReceiver *events.Receiver
 
-	done      chan<- struct{}
+	done      chan struct{}
 	eventSent chan struct{}
 
 	sync.Mutex // protects everything below
@@ -99,6 +99,9 @@ func getUser(be *backend, username string, c *protonmail.Client, privateKeys ope
 	defer be.Unlock()
 
 	if u, ok := be.users[username]; ok {
+		if u.c != c {
+			return nil, errors.New("previous login is disconnecting; try again")
+		}
 		u.Lock()
 		u.numClients++
 		u.Unlock()
@@ -143,6 +146,7 @@ func newUser(be *backend, username string, c *protonmail.Client, privateKeys ope
 	uu.db = db
 
 	if err := uu.initMailboxes(); err != nil {
+		_ = db.Close()
 		return nil, err
 	}
 
@@ -150,7 +154,7 @@ func newUser(be *backend, username string, c *protonmail.Client, privateKeys ope
 	uu.done = done
 	ch := make(chan *protonmail.Event)
 	go uu.receiveEvents(be.updates, ch)
-	uu.eventsReceiver = be.eventsManager.Register(c, u.Name, ch, done)
+	uu.eventsReceiver = be.eventsManager.Register(c, ch, done)
 
 	log.Printf("User %q logged in via IMAP", u.Name)
 	return uu, nil
@@ -436,19 +440,25 @@ func (u *user) Logout() error {
 	}
 
 	log.Printf("User %q logged out via IMAP", u.u.Name)
-	u.c = nil
-	u.u = nil
-	u.privateKeys = nil
 	return nil
 }
 
 func (u *user) poll() {
-	go u.eventsReceiver.Poll()
-	<-u.eventSent
+	u.eventsReceiver.Poll()
+	select {
+	case <-u.eventSent:
+	case <-u.done:
+	case <-u.c.Context.Done():
+	}
 }
 
 func (u *user) receiveEvents(updates chan<- imapbackend.Update, events <-chan *protonmail.Event) {
 	for event := range events {
+		select {
+		case <-u.done:
+			return
+		default:
+		}
 		var eventUpdates []imapbackend.Update
 
 		if event.Refresh&protonmail.EventRefreshMail != 0 {
@@ -573,11 +583,19 @@ func (u *user) receiveEvents(updates chan<- imapbackend.Update, events <-chan *p
 		}
 
 		for _, update := range eventUpdates {
-			updates <- update
+			select {
+			case updates <- update:
+			case <-u.done:
+				return
+			}
 		}
 		go func() {
 			for _, update := range eventUpdates {
-				<-update.Done()
+				select {
+				case <-update.Done():
+				case <-u.done:
+					return
+				}
 			}
 
 			select {

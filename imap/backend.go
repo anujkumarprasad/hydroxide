@@ -17,6 +17,7 @@ type backend struct {
 	sessions      *auth.Manager
 	eventsManager *events.Manager
 	updates       chan imapbackend.Update
+	listener      *Listener
 
 	sync.Mutex // protects everything below
 
@@ -29,18 +30,30 @@ func (be *backend) Login(info *imap.ConnInfo, username, password string) (imapba
 		return nil, err
 	}
 
-	return getUser(be, username, c, privateKeys)
+	u, err := getUser(be, username, c, privateKeys)
+	if err != nil {
+		return nil, err
+	}
+	if be.listener != nil {
+		be.listener.watch(info, c.Context.Done())
+	}
+	return u, nil
 }
 
 func (be *backend) Updates() <-chan imapbackend.Update {
 	return be.updates
 }
 
-func New(sessions *auth.Manager, eventsManager *events.Manager) imapbackend.Backend {
+func New(sessions *auth.Manager, eventsManager *events.Manager, listener ...*Listener) imapbackend.Backend {
+	var l *Listener
+	if len(listener) != 0 {
+		l = listener[0]
+	}
 	return &backend{
 		sessions:      sessions,
 		eventsManager: eventsManager,
 		updates:       make(chan imapbackend.Update, 50),
 		users:         make(map[string]*user),
+		listener:      l,
 	}
 }

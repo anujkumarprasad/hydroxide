@@ -105,7 +105,7 @@ podman exec -it hydroxide hydroxide auth <your_proton_username>
 
 Now open http://127.0.0.1:8000 and log in with:
 
-- **Username:** your Proton username (or full email address)
+- **Username:** the exact value you passed to `hydroxide auth`
 - **Password:** the **bridge password** — *not* your Proton account password
 
 Check the login state any time with:
@@ -113,6 +113,14 @@ Check the login state any time with:
 ```bash
 podman exec hydroxide hydroxide status
 ```
+
+Repeat `auth` for each account. To remove just one from the running bridge, use:
+
+```bash
+podman exec hydroxide hydroxide logout <username>
+```
+
+Run these commands in the Hydroxide container so they use the same `hydroxide-data` volume. Other accounts continue working; you don't need to restart the pod. Roundcube's web logout does not remove the saved account from Hydroxide.
 
 ---
 

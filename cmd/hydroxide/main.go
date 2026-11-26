@@ -3,14 +3,17 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/tls"
 	"flag"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/ProtonMail/go-crypto/openpgp"
 	"github.com/ProtonMail/go-crypto/openpgp/armor"
@@ -97,7 +100,13 @@ func listenAndServeSMTP(addr string, debug bool, authManager *auth.Manager, tlsC
 }
 
 func listenAndServeIMAP(addr string, debug bool, authManager *auth.Manager, eventsManager *events.Manager, tlsConfig *tls.Config) error {
-	be := imapbackend.New(authManager, eventsManager)
+	tcp, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	tracked := imapbackend.NewListener(tcp)
+	var listener net.Listener = tracked
+	be := imapbackend.New(authManager, eventsManager, tracked)
 	s := imapserver.New(be)
 	s.Addr = addr
 	s.AllowInsecureAuth = tlsConfig == nil
@@ -108,15 +117,16 @@ func listenAndServeIMAP(addr string, debug bool, authManager *auth.Manager, even
 
 	if s.TLSConfig != nil {
 		log.Println("IMAP server listening with TLS on", s.Addr)
-		return s.ListenAndServeTLS()
+		listener = tls.NewListener(tracked, tlsConfig)
+	} else {
+		log.Println("IMAP server listening on", s.Addr)
 	}
-
-	log.Println("IMAP server listening on", s.Addr)
-	return s.ListenAndServe()
+	return s.Serve(listener)
 }
 
 func listenAndServeCardDAV(addr string, authManager *auth.Manager, eventsManager *events.Manager, tlsConfig *tls.Config) error {
-	handlers := make(map[string]http.Handler)
+	var handlersMu sync.Mutex
+	handlers := make(map[*protonmail.Client]http.Handler)
 
 	s := &http.Server{
 		Addr:      addr,
@@ -142,14 +152,21 @@ func listenAndServeCardDAV(addr string, authManager *auth.Manager, eventsManager
 				return
 			}
 
-			h, ok := handlers[username]
+			handlersMu.Lock()
+			h, ok := handlers[c]
 			if !ok {
 				ch := make(chan *protonmail.Event)
-				eventsManager.Register(c, username, ch, nil)
+				eventsManager.Register(c, ch, c.Context.Done())
 				h = carddav.NewHandler(c, privateKeys, ch)
 
-				handlers[username] = h
+				handlers[c] = h
+				context.AfterFunc(c.Context, func() {
+					handlersMu.Lock()
+					delete(handlers, c)
+					handlersMu.Unlock()
+				})
 			}
+			handlersMu.Unlock()
 
 			h.ServeHTTP(resp, req)
 		}),
@@ -191,6 +208,7 @@ Commands:
 	imap			Run hydroxide as an IMAP server
 	import-messages <username> [file]	Import messages
 	export-messages [options...] <username>	Export messages
+	logout <username>	Remove a saved login and disconnect its sessions
 	sendmail <username> -- <args...>	sendmail(1) interface
 	serve			Run all servers
 	smtp			Run hydroxide as an SMTP server
@@ -411,19 +429,18 @@ func main() {
 		}
 
 		fmt.Println("Bridge password:", bridgePassword)
-	case "status":
-		usernames, err := auth.ListUsernames()
-		if err != nil {
+	case "logout":
+		if flag.NArg() != 2 || flag.Arg(1) == "" {
+			log.Fatal("usage: hydroxide logout <username>")
+		}
+		username := flag.Arg(1)
+		if err := auth.RemoveUser(username); err != nil {
 			log.Fatal(err)
 		}
-
-		if len(usernames) == 0 {
-			fmt.Printf("No logged in user.\n")
-		} else {
-			fmt.Printf("%v logged in user(s):\n", len(usernames))
-			for _, u := range usernames {
-				fmt.Printf("- %v\n", u)
-			}
+		fmt.Printf("Removed saved login for %q. Running Hydroxide servers will disconnect its sessions automatically.\n", username)
+	case "status":
+		if err := printStatus(); err != nil {
+			log.Fatal(err)
 		}
 	case "export-secret-keys":
 		exportSecretKeysCmd.Parse(flag.Args()[1:])
@@ -543,49 +560,42 @@ func main() {
 		}
 	case "smtp":
 		addr := *smtpHost + ":" + *smtpPort
-		authManager := auth.NewManager(newClient)
-		log.Fatal(listenAndServeSMTP(addr, debug, authManager, tlsConfig))
+		err = runServer(cmd, func(m *auth.Manager) error {
+			return listenAndServeSMTP(addr, debug, m, tlsConfig)
+		})
 	case "imap":
 		addr := *imapHost + ":" + *imapPort
-		authManager := auth.NewManager(newClient)
-		eventsManager := events.NewManager()
-		log.Fatal(listenAndServeIMAP(addr, debug, authManager, eventsManager, tlsConfig))
+		err = runServer(cmd, func(m *auth.Manager) error {
+			return listenAndServeIMAP(addr, debug, m, events.NewManager(), tlsConfig)
+		})
 	case "carddav":
 		addr := *carddavHost + ":" + *carddavPort
-		authManager := auth.NewManager(newClient)
-		eventsManager := events.NewManager()
-		log.Fatal(listenAndServeCardDAV(addr, authManager, eventsManager, tlsConfig))
+		err = runServer(cmd, func(m *auth.Manager) error {
+			return listenAndServeCardDAV(addr, m, events.NewManager(), tlsConfig)
+		})
 	case "serve":
 		smtpAddr := *smtpHost + ":" + *smtpPort
 		imapAddr := *imapHost + ":" + *imapPort
 		carddavAddr := *carddavHost + ":" + *carddavPort
 
-		authManager := auth.NewManager(newClient)
-		eventsManager := events.NewManager()
-
-		done := make(chan error, 4)
-		if !*disableSMTP {
-			go func() {
-				done <- listenAndServeSMTP(smtpAddr, debug, authManager, tlsConfig)
-			}()
-		}
-		if !*disableIMAP {
-			go func() {
-				done <- listenAndServeIMAP(imapAddr, debug, authManager, eventsManager, tlsConfig)
-			}()
-		}
-		if !*disableCardDAV {
-			go func() {
-				done <- listenAndServeCardDAV(carddavAddr, authManager, eventsManager, tlsConfig)
-			}()
-		}
-		if *healthPort != "" {
-			healthAddr := *healthHost + ":" + *healthPort
-			go func() {
-				done <- listenAndServeHealth(healthAddr)
-			}()
-		}
-		log.Fatal(<-done)
+		err = runServer(cmd, func(m *auth.Manager) error {
+			eventsManager := events.NewManager()
+			done := make(chan error, 4)
+			if !*disableSMTP {
+				go func() { done <- listenAndServeSMTP(smtpAddr, debug, m, tlsConfig) }()
+			}
+			if !*disableIMAP {
+				go func() { done <- listenAndServeIMAP(imapAddr, debug, m, eventsManager, tlsConfig) }()
+			}
+			if !*disableCardDAV {
+				go func() { done <- listenAndServeCardDAV(carddavAddr, m, eventsManager, tlsConfig) }()
+			}
+			if *healthPort != "" {
+				healthAddr := *healthHost + ":" + *healthPort
+				go func() { done <- listenAndServeHealth(healthAddr) }()
+			}
+			return <-done
+		})
 	case "sendmail":
 		username := flag.Arg(1)
 		if username == "" || flag.Arg(2) != "--" {
@@ -627,5 +637,8 @@ func main() {
 		if cmd != "help" {
 			log.Fatal("Unrecognized command")
 		}
+	}
+	if err != nil {
+		log.Fatal(err)
 	}
 }

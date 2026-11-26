@@ -18,4 +18,4 @@ auth.json
 *.log
 logs-*.json
 code.zip
-hydroxide
+/hydroxide

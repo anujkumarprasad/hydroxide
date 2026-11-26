@@ -38,7 +38,7 @@ An enhanced, high-performance, open-source ProtonMail bridge for headless and se
 ### 8. Self-Hosting & Production Readiness
 - **Health Check Endpoint:** Added `-health-host` and `-health-port` flags providing a lightweight `/healthz` HTTP endpoint returning `200 OK`.
 - **Minimal Docker Image:** Multi-stage `Dockerfile` producing a lean, production-grade container consuming ~15MB RAM.
-- **Docker Compose Stack:** Bundles Hydroxide and Roundcube webmail together out of the box.
+- **Docker Compose:** Runs Hydroxide with a persistent data volume. Roundcube can be added separately.
 
 ---
 
@@ -57,6 +57,17 @@ go build -o hydroxide ./cmd/hydroxide
 
 A unique **Bridge Password** will be generated. Save this password for your email client.
 
+Repeat `auth` with a different username to add another account. Each account gets its own bridge password and uses the same IMAP and SMTP ports. You can add an account while Hydroxide is running.
+
+```bash
+./hydroxide status
+./hydroxide logout <username>
+```
+
+Use the exact username shown by `status`. A running server using the same config directory disconnects the removed account's IMAP and SMTP sessions automatically, usually within a second. Other accounts stay connected. Logout is local to Hydroxide: it does not revoke the Proton session or delete any mail.
+
+`status` shows `saved` (the account has not authenticated on that server), `connected` (the server has authenticated the account; it may not have an open mail connection), or `needs sign-in` (the server detected that interactive Proton authentication is required). In the last case, run `auth` again and update your mail client with the new bridge password. Without a running server, `status` lists saved accounts only.
+
 ### 3. Run the Server
 ```bash
 ./hydroxide -health-port 8081 serve
@@ -72,12 +83,31 @@ Ports:
 
 ## 🐳 Docker Deployment
 
-Run Hydroxide and Roundcube webmail with Docker Compose:
+Run Hydroxide and manage accounts inside its container so the commands use the same persistent volume as the server:
 
 ```bash
-docker compose up -d
+docker compose up -d --build
+docker compose exec hydroxide hydroxide auth alice
+docker compose exec hydroxide hydroxide auth bob
+docker compose exec hydroxide hydroxide status
+docker compose exec hydroxide hydroxide logout alice
 ```
-Access Roundcube webmail at `http://localhost:80` and log in with your Proton username and Bridge Password.
+
+If you already deployed with a custom `-p` project name, keep using it so Compose reuses the same volume. To add Roundcube, attach it to the same Compose network (`hydroxide_default` for a project named `hydroxide`).
+
+```bash
+docker volume create hydroxide-roundcube
+docker run -d --name hydroxide-roundcube --network hydroxide_default \
+  -p 127.0.0.1:8000:80 \
+  -e ROUNDCUBEMAIL_DEFAULT_HOST=hydroxide \
+  -e ROUNDCUBEMAIL_DEFAULT_PORT=1143 \
+  -e ROUNDCUBEMAIL_SMTP_SERVER=hydroxide \
+  -e ROUNDCUBEMAIL_SMTP_PORT=1025 \
+  -v hydroxide-roundcube:/var/roundcube/db \
+  roundcube/roundcubemail:latest
+```
+
+Open `http://127.0.0.1:8000` and log in with the exact username passed to `auth` and that account's **bridge password**, not its Proton password. Roundcube's own **Log out** ends the webmail session; `hydroxide logout` removes the account from the bridge. For Podman, see [the Podman guide](README-podman.md).
 
 ---
 

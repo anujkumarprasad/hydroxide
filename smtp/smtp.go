@@ -2,6 +2,7 @@ package smtp
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -402,7 +403,9 @@ func SendMail(c *protonmail.Client, u *protonmail.User, privateKeys openpgp.Enti
 }
 
 type session struct {
-	be *backend
+	be        *backend
+	conn      *smtp.Conn
+	stopWatch func() bool
 
 	c           *protonmail.Client
 	u           *protonmail.User
@@ -444,6 +447,14 @@ func (s *session) authPlain(username, password string) error {
 	s.u = u
 	s.privateKeys = privateKeys
 	s.addrs = addrs
+	if s.stopWatch != nil {
+		s.stopWatch()
+	}
+	conn := s.conn.Conn()
+	s.stopWatch = context.AfterFunc(c.Context, func() {
+		// Close only the transport; the server owns protocol session teardown.
+		_ = conn.Close()
+	})
 	return nil
 }
 
@@ -486,7 +497,10 @@ func (s *session) Reset() {
 }
 
 func (s *session) Logout() error {
-	*s = session{be: s.be}
+	if s.stopWatch != nil {
+		s.stopWatch()
+	}
+	*s = session{be: s.be, conn: s.conn}
 	return nil
 }
 
@@ -494,8 +508,8 @@ type backend struct {
 	sessions *auth.Manager
 }
 
-func (be *backend) NewSession(_ *smtp.Conn) (smtp.Session, error) {
-	return &session{be: be}, nil
+func (be *backend) NewSession(conn *smtp.Conn) (smtp.Session, error) {
+	return &session{be: be, conn: conn}, nil
 }
 
 func New(sessions *auth.Manager) smtp.Backend {
