@@ -72,6 +72,11 @@ func requireTestCLI(t *testing.T, args ...string) string {
 
 func newTestAPI(t *testing.T) func() *protonmail.Client {
 	t.Helper()
+	return newTestAPIWithHook(t, nil)
+}
+
+func newTestAPIWithHook(t *testing.T, hook func(*http.Request)) func() *protonmail.Client {
+	t.Helper()
 	var keyBuf strings.Builder
 	entity, err := openpgp.NewEntity("Fixture", "", "fixture@example.test", nil)
 	if err != nil {
@@ -89,6 +94,9 @@ func newTestAPI(t *testing.T) func() *protonmail.Client {
 	}
 	keys := []*protonmail.PrivateKey{{ID: "key", Active: 1, PrivateKey: keyBuf.String()}}
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hook != nil {
+			hook(r)
+		}
 		resp := map[string]any{"Code": 1000}
 		user := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		switch r.URL.Path {
@@ -136,7 +144,7 @@ func TestLiveMultiAccountLogout(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go manager.Watch(ctx)
-	sl, err := statusListener("serve", manager)
+	sl, err := statusListener("serve", manager, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

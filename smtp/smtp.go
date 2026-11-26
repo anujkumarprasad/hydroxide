@@ -3,11 +3,13 @@ package smtp
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"strings"
+	"time"
 
 	"github.com/ProtonMail/go-crypto/openpgp"
 	"github.com/ProtonMail/go-crypto/openpgp/packet"
@@ -16,6 +18,7 @@ import (
 	"github.com/emersion/go-smtp"
 
 	"github.com/emersion/hydroxide/auth"
+	"github.com/emersion/hydroxide/metrics"
 	"github.com/emersion/hydroxide/protonmail"
 )
 
@@ -58,6 +61,54 @@ func bccFromRest(rcpt []string, ignoreMails []*mail.Address) []*mail.Address {
 }
 
 func SendMail(c *protonmail.Client, u *protonmail.User, privateKeys openpgp.EntityList, addrs []*protonmail.Address, rcpt []string, r io.Reader) error {
+	return sendMail(c, u, privateKeys, addrs, rcpt, r, false)
+}
+
+func SendEncryptedMail(c *protonmail.Client, u *protonmail.User, privateKeys openpgp.EntityList, addrs []*protonmail.Address, rcpt []string, r io.Reader) error {
+	return sendMail(c, u, privateKeys, addrs, rcpt, r, true)
+}
+
+var errEncryptionRequired = &smtp.SMTPError{Code: 550, EnhancedCode: smtp.EnhancedCode{5, 7, 1}, Message: "Encryption required, but at least one recipient has no usable public key"}
+
+func recipientKeys(c *protonmail.Client, recipients []*mail.Address, strict bool) ([]string, map[string]*openpgp.Entity, error) {
+	var plaintext []string
+	encrypted := make(map[string]*openpgp.Entity)
+	seen := make(map[string]bool)
+	for _, rcpt := range recipients {
+		if seen[rcpt.Address] {
+			continue
+		}
+		seen[rcpt.Address] = true
+		resp, err := c.GetPublicKeys(rcpt.Address)
+		if err != nil {
+			return nil, nil, fmt.Errorf("cannot get recipient public key: %w", err)
+		}
+		if resp != nil {
+			for _, key := range resp.Keys {
+				pub, err := key.Entity()
+				if err != nil {
+					continue
+				}
+				if _, ok := pub.EncryptionKey(time.Now()); ok {
+					encrypted[rcpt.Address] = pub
+					break
+				}
+			}
+		}
+		if encrypted[rcpt.Address] == nil {
+			if strict {
+				return nil, nil, errEncryptionRequired
+			}
+			if resp != nil && len(resp.Keys) != 0 {
+				return nil, nil, errors.New("recipient has a public key but it is not usable")
+			}
+			plaintext = append(plaintext, rcpt.Address)
+		}
+	}
+	return plaintext, encrypted, nil
+}
+
+func sendMail(c *protonmail.Client, u *protonmail.User, privateKeys openpgp.EntityList, addrs []*protonmail.Address, rcpt []string, r io.Reader, strict bool) error {
 	// Parse the incoming MIME message header
 	mr, err := mail.CreateReader(r)
 	if err != nil {
@@ -70,9 +121,9 @@ func SendMail(c *protonmail.Client, u *protonmail.User, privateKeys openpgp.Enti
 	ccList, _ := mr.Header.AddressList("Cc")
 	bccList, _ := mr.Header.AddressList("Bcc")
 
-	if len(bccList) == 0 {
-		bccList = bccFromRest(rcpt, append(toList, ccList...))
-	}
+	headerRecipients := append(append([]*mail.Address{}, toList...), ccList...)
+	headerRecipients = append(headerRecipients, bccList...)
+	bccList = append(bccList, bccFromRest(rcpt, headerRecipients)...)
 
 	if len(fromList) != 1 {
 		return errors.New("the From field must contain exactly one address")
@@ -146,6 +197,13 @@ func SendMail(c *protonmail.Client, u *protonmail.User, privateKeys openpgp.Enti
 	}
 	if privateKey == nil {
 		return errors.New("sender address key hasn't been decrypted")
+	}
+
+	// Check every recipient before creating a draft or uploading attachments.
+	recipients := append(append(append([]*mail.Address{}, toList...), ccList...), bccList...)
+	plaintextRecipients, encryptedRecipients, err := recipientKeys(c, recipients, strict)
+	if err != nil {
+		return err
 	}
 
 	msgID, err := mr.Header.MessageID()
@@ -308,35 +366,6 @@ func SendMail(c *protonmail.Client, u *protonmail.User, privateKeys openpgp.Enti
 		return fmt.Errorf("cannot update draft message: %v", err)
 	}
 
-	// Split internal recipients and plaintext recipients
-
-	recipients := make([]*mail.Address, 0, len(toList)+len(ccList)+len(bccList))
-	recipients = append(recipients, toList...)
-	recipients = append(recipients, ccList...)
-	recipients = append(recipients, bccList...)
-
-	var plaintextRecipients []string
-	encryptedRecipients := make(map[string]*openpgp.Entity)
-	for _, rcpt := range recipients {
-		resp, err := c.GetPublicKeys(rcpt.Address)
-		if err != nil {
-			return fmt.Errorf("cannot get public key for address %q: %v", rcpt.Address, err)
-		}
-
-		if len(resp.Keys) == 0 {
-			plaintextRecipients = append(plaintextRecipients, rcpt.Address)
-			continue
-		}
-
-		// TODO: only keys with Send == 1
-		pub, err := resp.Keys[0].Entity()
-		if err != nil {
-			return err
-		}
-
-		encryptedRecipients[rcpt.Address] = pub
-	}
-
 	// Create and send the outgoing message
 	log.Println("sending message")
 	outgoing := &protonmail.OutgoingMessage{ID: msg.ID}
@@ -405,7 +434,7 @@ func SendMail(c *protonmail.Client, u *protonmail.User, privateKeys openpgp.Enti
 type session struct {
 	be        *backend
 	conn      *smtp.Conn
-	stopWatch func() bool
+	stopWatch func()
 
 	c           *protonmail.Client
 	u           *protonmail.User
@@ -424,7 +453,12 @@ func (s *session) AuthMechanisms() []string {
 	return []string{sasl.Plain}
 }
 
-func (s *session) authPlain(username, password string) error {
+func (s *session) authPlain(username, password string) (err error) {
+	start := time.Now()
+	defer func() { metrics.SMTPLogin.Observe(start, err != nil) }()
+	if !s.be.options.Gate.Allows(username) {
+		return smtp.ErrAuthFailed
+	}
 	c, privateKeys, err := s.be.sessions.Auth(username, password)
 	if err != nil {
 		if errors.Is(err, auth.ErrUnauthorized) {
@@ -445,19 +479,33 @@ func (s *session) authPlain(username, password string) error {
 
 	// TODO: decrypt private keys in u.Addresses
 
-	log.Printf("%s logged in", username)
+	conn := s.conn.Conn()
+	if secure, ok := conn.(*tls.Conn); ok {
+		conn = secure.NetConn()
+	}
+	closeTransport := func() {
+		// Close only the transport; the server owns protocol session teardown.
+		_ = conn.Close()
+	}
+	stopGate, allowed := s.be.options.Gate.Watch(username, closeTransport)
+	if !allowed {
+		return smtp.ErrAuthFailed
+	}
+	if s.stopWatch != nil {
+		s.stopWatch()
+	}
+	stopLogout := context.AfterFunc(c.Context, closeTransport)
+	metrics.SMTPSessions.Add(1)
+	s.stopWatch = func() {
+		stopGate()
+		stopLogout()
+		metrics.SMTPSessions.Add(-1)
+	}
 	s.c = c
 	s.u = u
 	s.privateKeys = privateKeys
 	s.addrs = addrs
-	if s.stopWatch != nil {
-		s.stopWatch()
-	}
-	conn := s.conn.Conn()
-	s.stopWatch = context.AfterFunc(c.Context, func() {
-		// Close only the transport; the server owns protocol session teardown.
-		_ = conn.Close()
-	})
+	log.Printf("%s logged in", username)
 	return nil
 }
 
@@ -492,7 +540,7 @@ func (s *session) Data(r io.Reader) error {
 	if s.c == nil {
 		return smtp.ErrAuthRequired
 	}
-	return SendMail(s.c, s.u, s.privateKeys, s.addrs, s.allReceivers, r)
+	return sendMail(s.c, s.u, s.privateKeys, s.addrs, s.allReceivers, r, s.be.options.RequireEncryption)
 }
 
 func (s *session) Reset() {
@@ -509,12 +557,22 @@ func (s *session) Logout() error {
 
 type backend struct {
 	sessions auth.Authenticator
+	options  Options
+}
+
+type Options struct {
+	RequireEncryption bool
+	Gate              *auth.Gate
 }
 
 func (be *backend) NewSession(conn *smtp.Conn) (smtp.Session, error) {
 	return &session{be: be, conn: conn}, nil
 }
 
-func New(sessions auth.Authenticator) smtp.Backend {
-	return &backend{sessions}
+func New(sessions auth.Authenticator, options ...Options) smtp.Backend {
+	b := &backend{sessions: sessions}
+	if len(options) != 0 {
+		b.options = options[0]
+	}
+	return b
 }

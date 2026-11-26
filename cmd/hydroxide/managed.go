@@ -8,12 +8,15 @@ import (
 	"log"
 	"maps"
 	"net"
+	"net/http"
 	"slices"
+	"time"
 
 	"github.com/emersion/hydroxide/auth"
 	"github.com/emersion/hydroxide/config"
 	"github.com/emersion/hydroxide/events"
 	imapbackend "github.com/emersion/hydroxide/imap"
+	smtpbackend "github.com/emersion/hydroxide/smtp"
 )
 
 type boundEndpoint struct {
@@ -38,13 +41,13 @@ func bindEndpoints(a *config.Access, disabled map[string]bool) ([]boundEndpoint,
 		}
 		endpoints = append(endpoints, boundEndpoint{name: name, Endpoint: e, Listener: l})
 	}
-	if len(endpoints) == 0 {
+	if len(endpoints) == 0 && a.Managed {
 		return nil, errors.New("no enabled group-only endpoints; add an endpoint or explicitly restore default listeners")
 	}
 	return endpoints, nil
 }
 
-func serveManaged(ctx context.Context, a *config.Access, disabled map[string]bool, healthAddr string, debug bool, m *auth.Manager, tlsConfig *tls.Config) error {
+func serveConfigured(ctx context.Context, a *config.Access, disabled map[string]bool, healthAddr string, m *auth.Manager, tlsConfig *tls.Config, requireEncryption bool) error {
 	endpoints, err := bindEndpoints(a, disabled)
 	if err != nil {
 		return err
@@ -54,28 +57,84 @@ func serveManaged(ctx context.Context, a *config.Access, disabled map[string]boo
 			bound.Close()
 		}
 	}()
-	return serveBoundEndpoints(ctx, a, endpoints, healthAddr, debug, m, tlsConfig)
+	var health net.Listener
+	if healthAddr != "" {
+		health, err = net.Listen("tcp", healthAddr)
+		if err != nil {
+			return fmt.Errorf("bind health endpoint: %w", err)
+		}
+		defer health.Close()
+	}
+	if len(endpoints) == 0 && health == nil {
+		return errors.New("no enabled listeners")
+	}
+	return serveBoundEndpoints(ctx, a, endpoints, health, m, tlsConfig, requireEncryption)
 }
 
-func serveBoundEndpoints(ctx context.Context, a *config.Access, endpoints []boundEndpoint, healthAddr string, debug bool, m *auth.Manager, tlsConfig *tls.Config) error {
+type endpointGate struct {
+	endpoint boundEndpoint
+	gate     *auth.Gate
+}
+
+func watchEndpointPolicy(ctx context.Context, gates []endpointGate) {
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			a, err := config.LoadAccess()
+			if err != nil {
+				log.Printf("Cannot reload group policy; keeping last applied policy: %v", err)
+				continue
+			}
+			for _, route := range gates {
+				e := route.endpoint
+				current, ok := a.Endpoints[e.name]
+				active := a.Managed && ok && current.Protocol == e.Protocol && current.Address == e.Address
+				group := ""
+				if active {
+					group = current.Group
+				}
+				route.gate.SetMembers(a.Groups[group])
+				updateRuntimeEndpoint(ctx, e, group, active)
+			}
+		}
+	}
+}
+
+func serveBoundEndpoints(ctx context.Context, a *config.Access, endpoints []boundEndpoint, health net.Listener, m *auth.Manager, tlsConfig *tls.Config, requireEncryption bool) error {
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
 	done := make(chan error, len(endpoints)+1)
 	ev := events.NewManager()
 	var imapListeners []net.Listener
+	var gates []endpointGate
 	for _, e := range endpoints {
-		allow := func(username string) bool { return a.Allows(e.Group, username) }
+		var gate *auth.Gate
+		if a.Managed {
+			gate = auth.NewGate(a.Groups[e.Group])
+			gates = append(gates, endpointGate{e, gate})
+		}
+		updateRuntimeEndpoint(ctx, e, e.Group, true)
 		log.Printf("%s endpoint %q listening on %s (group %q)", e.Protocol, e.name, e.Addr(), e.Group)
 		switch e.Protocol {
 		case "imap":
-			imapListeners = append(imapListeners, imapbackend.Route(e.Listener, allow))
+			l := e.Listener
+			if gate != nil {
+				l = imapbackend.Route(l, gate)
+			}
+			imapListeners = append(imapListeners, l)
 		case "smtp":
-			s := newSMTPServer(debug, auth.Restrict(m, allow), tlsConfig)
+			s := newSMTPServer(m, tlsConfig, smtpbackend.Options{Gate: gate, RequireEncryption: requireEncryption})
 			l := e.Listener
 			if tlsConfig != nil {
 				l = tls.NewListener(l, tlsConfig)
 			}
 			go func() { done <- s.Serve(l) }()
 		case "carddav":
-			s := newCardDAVServer(auth.Restrict(m, allow), ev, tlsConfig)
+			s := newCardDAVServer(auth.Restrict(m, gate.Allows), ev, tlsConfig)
 			go func() {
 				if tlsConfig != nil {
 					done <- s.ServeTLS(e.Listener, "", "")
@@ -88,11 +147,20 @@ func serveBoundEndpoints(ctx context.Context, a *config.Access, endpoints []boun
 	if len(imapListeners) != 0 {
 		l := combineListeners(imapListeners)
 		defer l.Close()
-		tracked := imapbackend.NewRestrictedListener(l)
-		go func() { done <- serveIMAP(tracked, debug, m, ev, tlsConfig) }()
+		tracked := imapbackend.NewListener(l)
+		if a.Managed {
+			tracked = imapbackend.NewRestrictedListener(l)
+		}
+		go func() { done <- serveIMAP(tracked, m, ev, tlsConfig) }()
 	}
-	if healthAddr != "" {
-		go func() { done <- listenAndServeHealth(healthAddr) }()
+	if health != nil {
+		s := &http.Server{Handler: healthHandler(ctx), ReadHeaderTimeout: 5 * time.Second}
+		defer s.Close()
+		go func() { done <- s.Serve(health) }()
+	}
+	setRuntimeReady(ctx)
+	if len(gates) != 0 {
+		go watchEndpointPolicy(ctx, gates)
 	}
 	select {
 	case <-ctx.Done():

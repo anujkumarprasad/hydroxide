@@ -285,7 +285,11 @@ func (r restrictedAuth) Auth(username, password string) (*protonmail.Client, ope
 	if !r.allow(username) {
 		return nil, nil, ErrUnauthorized
 	}
-	return r.Authenticator.Auth(username, password)
+	c, keys, err := r.Authenticator.Auth(username, password)
+	if err == nil && !r.allow(username) {
+		return nil, nil, ErrUnauthorized
+	}
+	return c, keys, err
 }
 
 func Restrict(a Authenticator, allow func(string) bool) Authenticator {
@@ -295,10 +299,37 @@ func Restrict(a Authenticator, allow func(string) bool) Authenticator {
 type Manager struct {
 	newClient    func() *protonmail.Client
 	authenticate func(*protonmail.Client, *CachedAuth, string) (openpgp.EntityList, error)
-	loginLocks   [64]sync.Mutex
+	loginMu      sync.Mutex
+	loginLocks   map[string]*loginLock
 	mu           sync.Mutex
 	sessions     map[string]*session
 	needsSignIn  map[string]string
+}
+
+type loginLock struct {
+	sync.Mutex
+	users int
+}
+
+func (m *Manager) lockLogin(username string) func() {
+	m.loginMu.Lock()
+	l := m.loginLocks[username]
+	if l == nil {
+		l = new(loginLock)
+		m.loginLocks[username] = l
+	}
+	l.users++
+	m.loginMu.Unlock()
+	l.Lock()
+	return func() {
+		l.Unlock()
+		m.loginMu.Lock()
+		l.users--
+		if l.users == 0 {
+			delete(m.loginLocks, username)
+		}
+		m.loginMu.Unlock()
+	}
 }
 
 // refresh serializes Proton token rotation across processes for this account,
@@ -351,9 +382,8 @@ func (m *Manager) Auth(username, password string) (*protonmail.Client, openpgp.E
 	}
 	copy(secretKey[:], passwordBytes)
 
-	loginLock := &m.loginLocks[sha256.Sum256([]byte(username))[0]%byte(len(m.loginLocks))]
-	loginLock.Lock()
-	defer loginLock.Unlock()
+	unlock := m.lockLogin(username)
+	defer unlock()
 
 	m.mu.Lock()
 	auths, err := readCachedAuths()
@@ -503,6 +533,7 @@ func NewManager(newClient func() *protonmail.Client) *Manager {
 	return &Manager{
 		newClient:    newClient,
 		authenticate: authenticate,
+		loginLocks:   make(map[string]*loginLock),
 		sessions:     make(map[string]*session),
 		needsSignIn:  make(map[string]string),
 	}

@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/emersion/hydroxide/auth"
 	"github.com/emersion/hydroxide/config"
+	"github.com/emersion/hydroxide/metrics"
 )
 
 func TestAccessCommands(t *testing.T) {
@@ -90,7 +92,8 @@ func testGroupOnlyNetworkListeners(t *testing.T, serverTLS, clientTLS *tls.Confi
 	alice := addTestAccount(t, "alice")
 	bob := addTestAccount(t, "bob")
 	a := &config.Access{
-		Managed: true,
+		Managed:   true,
+		Endpoints: make(map[string]config.Endpoint),
 		Groups: map[string][]string{
 			"only-alice": {"alice"},
 			"only-bob":   {"bob"},
@@ -106,18 +109,32 @@ func testGroupOnlyNetworkListeners(t *testing.T, serverTLS, clientTLS *tls.Confi
 		}
 		t.Cleanup(func() { l.Close() })
 		addr := l.Addr().String()
-		endpoints = append(endpoints, boundEndpoint{group + "-" + protocol, config.Endpoint{Protocol: protocol, Address: addr, Group: group}, l})
+		name := group + "-" + protocol
+		e := config.Endpoint{Protocol: protocol, Address: addr, Group: group}
+		a.Endpoints[name] = e
+		endpoints = append(endpoints, boundEndpoint{name, e, l})
 		return addr
 	}
 	ai, bi, shared := bind("imap", "only-alice"), bind("imap", "only-bob"), bind("imap", "shared")
 	as, bs := bind("smtp", "only-alice"), bind("smtp", "only-bob")
 	card := bind("carddav", "only-bob")
+	if err := config.UpdateAccess(func(next *config.Access) error { *next = *a; return nil }); err != nil {
+		t.Fatal(err)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	m := auth.NewManager(newTestAPI(t))
 	go m.Watch(ctx)
+	rt := &runtimeState{endpoints: make(map[string]liveEndpoint)}
+	ctx = context.WithValue(ctx, runtimeKey{}, rt)
+	status, err := statusListener("serve", m, rt)
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	defer status.Close()
 	done := make(chan error, 1)
-	go func() { done <- serveBoundEndpoints(ctx, a, endpoints, "", false, m, serverTLS) }()
+	go func() { done <- serveBoundEndpoints(ctx, a, endpoints, nil, m, serverTLS, false) }()
 	defer func() {
 		cancel()
 		select {
@@ -160,16 +177,16 @@ func testGroupOnlyNetworkListeners(t *testing.T, serverTLS, clientTLS *tls.Confi
 		}
 		return c
 	}
-	loginSMTP := func(addr, user, pass, want string) {
+	loginSMTP := func(addr, user, pass, want string) *testMailConn {
 		t.Helper()
 		c := dial(addr)
-		defer c.c.Close()
 		c.expect("220 ")
 		c.send("EHLO localhost")
 		for !strings.HasPrefix(c.expect("250"), "250 ") {
 		}
 		c.send("AUTH PLAIN %s", base64.StdEncoding.EncodeToString([]byte("\x00"+user+"\x00"+pass)))
 		c.expect(want)
+		return c
 	}
 	loginCardDAV := func(user, pass string, want int) {
 		t.Helper()
@@ -203,10 +220,106 @@ func testGroupOnlyNetworkListeners(t *testing.T, serverTLS, clientTLS *tls.Confi
 	defer sharedAlice.c.Close()
 	sharedBob := loginIMAP(shared, "bob", bob, "a OK")
 	defer sharedBob.c.Close()
-	loginSMTP(as, "alice", alice, "235 ")
-	loginSMTP(as, "bob", bob, "535 ")
-	loginSMTP(bs, "bob", bob, "235 ")
-	loginSMTP(bs, "alice", alice, "535 ")
+	aliceSMTP := loginSMTP(as, "alice", alice, "235 ")
+	defer aliceSMTP.c.Close()
+	loginSMTP(as, "bob", bob, "535 ").c.Close()
+	bobSMTP := loginSMTP(bs, "bob", bob, "235 ")
+	defer bobSMTP.c.Close()
+	loginSMTP(bs, "alice", alice, "535 ").c.Close()
 	loginCardDAV("alice", alice, http.StatusUnauthorized)
 	loginCardDAV("bob", bob, http.StatusNoContent)
+	sharedAlice.send("z EXAMINE INBOX")
+	for !strings.HasPrefix(sharedAlice.expect(""), "z OK") {
+	}
+	if out := requireTestCLI(t, "doctor"); !strings.Contains(out, "(serve): ready") || !strings.Contains(out, "group \"shared\") — active") {
+		t.Fatal(out)
+	}
+	if out := requireTestCLI(t, "metrics"); !strings.Contains(out, `"inbox_open"`) || strings.Contains(out, alice) || strings.Contains(out, "only-alice") {
+		t.Fatal("unexpected private metrics output")
+	}
+	if clientTLS == nil {
+		t.Setenv("HYDROXIDE_BRIDGE_PASS", alice)
+		if out := requireTestCLI(t, "bench", "-addr", shared, "-n", "2", "-concurrency", "1", "alice"); !strings.Contains(out, "Completed 2/2") {
+			t.Fatal(out)
+		}
+	}
+
+	requireTestCLI(t, "group", "remove", "only-alice", "alice")
+	aliceConn.expectDisconnect()
+	aliceSMTP.expectDisconnect()
+	loginIMAP(ai, "alice", alice, "a NO").c.Close()
+	loginSMTP(as, "alice", alice, "535 ").c.Close()
+	sharedAlice.send("b NOOP")
+	sharedAlice.expect("b OK")
+	bobConn.send("b NOOP")
+	bobConn.expect("b OK")
+	bobSMTP.send("NOOP")
+	bobSMTP.expect("250 ")
+}
+
+func TestSlowIMAPLoginDoesNotBlockOtherAccount(t *testing.T) {
+	isolatedTestConfig(t)
+	alice, bob := addTestAccount(t, "alice"), addTestAccount(t, "bob")
+	started, release := make(chan struct{}), make(chan struct{})
+	m := auth.NewManager(newTestAPIWithHook(t, func(r *http.Request) {
+		if r.URL.Path == "/labels" && r.Header.Get("Authorization") == "Bearer alice" {
+			close(started)
+			<-release
+		}
+	}))
+	defer close(release)
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go m.Watch(ctx)
+	go serveBoundEndpoints(ctx, &config.Access{}, []boundEndpoint{{"imap", config.Endpoint{Protocol: "imap"}, l}}, nil, m, nil, false)
+	login := func(user, pass string) *testMailConn {
+		t.Helper()
+		c, err := net.DialTimeout("tcp", l.Addr().String(), time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		conn := &testMailConn{t, c, bufio.NewReader(c)}
+		conn.expect("* OK")
+		conn.send("a LOGIN %s %s", user, pass)
+		return conn
+	}
+	login("alice", alice)
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Alice never reached the slow API call")
+	}
+	c := login("bob", bob)
+	for {
+		if line := c.expect(""); strings.HasPrefix(line, "a ") {
+			if !strings.HasPrefix(line, "a OK") {
+				t.Fatalf("Bob login failed: %q", line)
+			}
+			break
+		}
+	}
+	if metrics.IMAPSessions.Load() < 1 {
+		t.Fatal("active login not reflected in metrics")
+	}
+}
+
+func TestDoctorReportsBindConflict(t *testing.T) {
+	isolatedTestConfig(t)
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	requireTestCLI(t, "group", "create", "private")
+	requireTestCLI(t, "endpoint", "add", "private-imap", "imap", l.Addr().String(), "private")
+	out, err := testCLI("doctor")
+	if err == nil || !strings.Contains(out, fmt.Sprintf("%s (group \"private\") — cannot bind", l.Addr())) {
+		t.Fatalf("expected bind conflict, got %v: %s", err, out)
+	}
 }

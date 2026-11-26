@@ -5,6 +5,9 @@ import (
 	"sync"
 
 	"github.com/emersion/go-imap"
+
+	"github.com/emersion/hydroxide/auth"
+	"github.com/emersion/hydroxide/metrics"
 )
 
 // Listener lets the IMAP backend close the transport for a specific login.
@@ -23,7 +26,7 @@ type trackedConn struct {
 	key      [2]string
 	done     chan struct{}
 	once     sync.Once
-	allow    func(string) bool
+	gate     *auth.Gate
 }
 
 func NewListener(l net.Listener) *Listener {
@@ -38,17 +41,17 @@ func NewRestrictedListener(l net.Listener) *Listener {
 
 type routedConn struct {
 	net.Conn
-	allow func(string) bool
+	gate *auth.Gate
 }
 
 type routedListener struct {
 	net.Listener
-	allow func(string) bool
+	gate *auth.Gate
 }
 
 // Route tags accepted connections with the originating listener's policy.
-func Route(l net.Listener, allow func(string) bool) net.Listener {
-	return &routedListener{Listener: l, allow: allow}
+func Route(l net.Listener, gate *auth.Gate) net.Listener {
+	return &routedListener{Listener: l, gate: gate}
 }
 
 func (l *routedListener) Accept() (net.Conn, error) {
@@ -56,7 +59,7 @@ func (l *routedListener) Accept() (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &routedConn{Conn: c, allow: l.allow}, nil
+	return &routedConn{Conn: c, gate: l.gate}, nil
 }
 
 func addrKey(local, remote net.Addr) [2]string {
@@ -70,7 +73,7 @@ func (l *Listener) Accept() (net.Conn, error) {
 	}
 	t := &trackedConn{Conn: c, listener: l, key: addrKey(c.LocalAddr(), c.RemoteAddr()), done: make(chan struct{})}
 	if r, ok := c.(*routedConn); ok {
-		t.allow = r.allow
+		t.gate = r.gate
 	}
 	l.mu.Lock()
 	l.conns[t.key] = t
@@ -88,7 +91,7 @@ func (l *Listener) allows(info *imap.ConnInfo, username string) bool {
 	l.mu.Lock()
 	c := l.conns[addrKey(info.LocalAddr, info.RemoteAddr)]
 	l.mu.Unlock()
-	return c != nil && c.allow != nil && c.allow(username)
+	return c != nil && c.gate != nil && c.gate.Allows(username)
 }
 
 func (c *trackedConn) Close() error {
@@ -104,17 +107,29 @@ func (c *trackedConn) Close() error {
 	return c.Conn.Close()
 }
 
-func (l *Listener) watch(info *imap.ConnInfo, revoked <-chan struct{}) {
+func (l *Listener) watch(info *imap.ConnInfo, username string, revoked <-chan struct{}) bool {
+	if info == nil {
+		return false
+	}
 	l.mu.Lock()
 	c := l.conns[addrKey(info.LocalAddr, info.RemoteAddr)]
 	l.mu.Unlock()
-	if c != nil {
-		go func() {
-			select {
-			case <-revoked:
-				_ = c.Close()
-			case <-c.done:
-			}
-		}()
+	if c == nil || (l.restricted && c.gate == nil) {
+		return false
 	}
+	stop, allowed := c.gate.Watch(username, func() { _ = c.Close() })
+	if !allowed {
+		return false
+	}
+	metrics.IMAPSessions.Add(1)
+	go func() {
+		defer stop()
+		defer metrics.IMAPSessions.Add(-1)
+		select {
+		case <-revoked:
+			_ = c.Close()
+		case <-c.done:
+		}
+	}()
+	return true
 }

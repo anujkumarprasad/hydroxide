@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/ioutil"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -16,12 +17,16 @@ import (
 
 	"github.com/ProtonMail/go-crypto/openpgp"
 
-	"log"
+	"github.com/emersion/hydroxide/metrics"
 )
 
 const Version = 3
 
 const headerAPIVersion = "X-Pm-Apiversion"
+
+// Use the default transport's connection pool, but bound the complete request,
+// including reading the body. Callers may supply their own HTTPClient.
+var defaultHTTPClient = &http.Client{Timeout: 45 * time.Second}
 
 type resp struct {
 	Code int
@@ -138,10 +143,6 @@ func (c *Client) newRequest(method, path string, body io.Reader) (*http.Request,
 		return nil, err
 	}
 
-	if c.Debug {
-		log.Printf(">> %v %v\n", req.Method, req.URL.Path)
-	}
-
 	req.Header.Set("X-Pm-Appversion", c.AppVersion)
 	req.Header.Set(headerAPIVersion, strconv.Itoa(Version))
 	c.setRequestAuthorization(req)
@@ -160,10 +161,6 @@ func (c *Client) newJSONRequest(method, path string, body interface{}) (*http.Re
 		return nil, err
 	}
 
-	if c.Debug {
-		log.Print(string(b))
-	}
-
 	req.Header.Set("Content-Type", "application/json")
 	req.GetBody = func() (io.ReadCloser, error) {
 		return ioutil.NopCloser(bytes.NewReader(b)), nil
@@ -171,12 +168,23 @@ func (c *Client) newJSONRequest(method, path string, body interface{}) (*http.Re
 	return req, nil
 }
 
-func (c *Client) do(req *http.Request) (*http.Response, error) {
+func (c *Client) do(req *http.Request) (result *http.Response, resultErr error) {
+	start := time.Now()
+	defer func() {
+		status := 0
+		if result != nil {
+			status = result.StatusCode
+		}
+		metrics.ProtonAPI.Observe(start, resultErr != nil || status >= 400)
+		if c.Debug {
+			log.Printf("Proton API %s status=%d duration=%s", req.Method, status, time.Since(start).Round(time.Millisecond))
+		}
+	}()
 	req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64; rv:101.0) Gecko/20100101 Firefox/101.0")
 
 	httpClient := c.HTTPClient
 	if httpClient == nil {
-		httpClient = http.DefaultClient
+		httpClient = defaultHTTPClient
 	}
 
 	resp, err := httpClient.Do(req)
@@ -227,19 +235,18 @@ func (c *Client) doJSON(req *http.Request, respData interface{}) error {
 	defer resp.Body.Close()
 
 	if err := json.NewDecoder(resp.Body).Decode(respData); err != nil {
+		metrics.ProtonJSONErrors.Add(1)
 		return err
-	}
-
-	if c.Debug {
-		log.Printf("<< %v %v", req.Method, req.URL.Path)
-		log.Printf("%#v", respData)
 	}
 
 	if maybeError, ok := respData.(maybeError); ok {
 		if err := maybeError.Err(); err != nil {
-			log.Printf("request failed: %v %v: %v", req.Method, req.URL.String(), err)
+			metrics.ProtonJSONErrors.Add(1)
 			return err
 		}
+	}
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("Proton API returned HTTP %d", resp.StatusCode)
 	}
 	return nil
 }

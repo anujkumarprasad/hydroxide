@@ -14,6 +14,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/ProtonMail/go-crypto/openpgp"
 	"github.com/ProtonMail/go-crypto/openpgp/armor"
@@ -79,48 +80,22 @@ func askBridgePass() (string, error) {
 	return string(b), err
 }
 
-func newSMTPServer(debug bool, authManager auth.Authenticator, tlsConfig *tls.Config) *smtp.Server {
-	be := smtpbackend.New(authManager)
+func newSMTPServer(authManager auth.Authenticator, tlsConfig *tls.Config, options smtpbackend.Options) *smtp.Server {
+	be := smtpbackend.New(authManager, options)
 	s := smtp.NewServer(be)
 	s.Domain = "localhost" // TODO: make this configurable
 	s.AllowInsecureAuth = tlsConfig == nil
 	s.TLSConfig = tlsConfig
-	if debug {
-		s.Debug = os.Stdout
-	}
 	return s
 }
 
-func listenAndServeSMTP(addr string, debug bool, authManager *auth.Manager, tlsConfig *tls.Config) error {
-	s := newSMTPServer(debug, authManager, tlsConfig)
-	s.Addr = addr
-	if s.TLSConfig != nil {
-		log.Println("SMTP server listening with TLS on", s.Addr)
-		return s.ListenAndServeTLS()
-	}
-
-	log.Println("SMTP server listening on", s.Addr)
-	return s.ListenAndServe()
-}
-
-func listenAndServeIMAP(addr string, debug bool, authManager *auth.Manager, eventsManager *events.Manager, tlsConfig *tls.Config) error {
-	tcp, err := net.Listen("tcp", addr)
-	if err != nil {
-		return err
-	}
-	log.Println("IMAP server listening on", tcp.Addr())
-	return serveIMAP(imapbackend.NewListener(tcp), debug, authManager, eventsManager, tlsConfig)
-}
-
-func serveIMAP(tracked *imapbackend.Listener, debug bool, authManager *auth.Manager, eventsManager *events.Manager, tlsConfig *tls.Config) error {
+func serveIMAP(tracked *imapbackend.Listener, authManager *auth.Manager, eventsManager *events.Manager, tlsConfig *tls.Config) error {
 	var listener net.Listener = tracked
 	be := imapbackend.New(authManager, eventsManager, tracked)
 	s := imapserver.New(be)
 	s.AllowInsecureAuth = tlsConfig == nil
 	s.TLSConfig = tlsConfig
-	if debug {
-		s.Debug = os.Stdout
-	}
+	s.Enable(inboxMetrics{})
 
 	if s.TLSConfig != nil {
 		listener = tls.NewListener(tracked, tlsConfig)
@@ -133,7 +108,8 @@ func newCardDAVServer(authManager auth.Authenticator, eventsManager *events.Mana
 	handlers := make(map[*protonmail.Client]http.Handler)
 
 	return &http.Server{
-		TLSConfig: tlsConfig,
+		TLSConfig:         tlsConfig,
+		ReadHeaderTimeout: 5 * time.Second,
 		Handler: http.HandlerFunc(func(resp http.ResponseWriter, req *http.Request) {
 			resp.Header().Set("WWW-Authenticate", "Basic")
 
@@ -176,26 +152,21 @@ func newCardDAVServer(authManager auth.Authenticator, eventsManager *events.Mana
 	}
 }
 
-func listenAndServeCardDAV(addr string, authManager *auth.Manager, eventsManager *events.Manager, tlsConfig *tls.Config) error {
-	s := newCardDAVServer(authManager, eventsManager, tlsConfig)
-	s.Addr = addr
-	if s.TLSConfig != nil {
-		log.Println("CardDAV server listening with TLS on", s.Addr)
-		return s.ListenAndServeTLS("", "")
-	}
-
-	log.Println("CardDAV server listening on", s.Addr)
-	return s.ListenAndServe()
-}
-
-func listenAndServeHealth(addr string) error {
+func healthHandler(ctx context.Context) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte("OK\n"))
 	})
-	log.Println("Health server listening on", addr)
-	return http.ListenAndServe(addr, mux)
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
+		rt, _ := ctx.Value(runtimeKey{}).(*runtimeState)
+		if ready, _ := rt.snapshot(); !ready {
+			http.Error(w, "Mail listeners are not ready", http.StatusServiceUnavailable)
+			return
+		}
+		w.Write([]byte("OK\n"))
+	})
+	return mux
 }
 
 func isMbox(br *bufio.Reader) (bool, error) {
@@ -212,9 +183,12 @@ Commands:
 	auth <username>		Login to ProtonMail via hydroxide
 	account <action>	List, show, add, or remove accounts
 	carddav			Run hydroxide as a CardDAV server
+	doctor			Check configured and active listeners
 	endpoint <action>	Manage group-only listeners
 	export-secret-keys <username> Export secret keys
 	imap			Run hydroxide as an IMAP server
+	bench [options...] <username>  Benchmark IMAP login and read-only inbox open
+	metrics			Read aggregate metrics from local servers
 	import-messages <username> [file]	Import messages
 	export-messages [options...] <username>	Export messages
 	group <action>		Manage account groups
@@ -226,7 +200,9 @@ Commands:
 
 Global options:
 	-debug
-		Enable debug logs
+		Log Proton API method, HTTP status and timing only
+	-require-encryption
+		Refuse to send if any recipient has no usable OpenPGP key
 	-api-endpoint <url>
 		ProtonMail API endpoint
 	-app-version <version>
@@ -265,7 +241,8 @@ Environment variables:
 `
 
 func main() {
-	flag.BoolVar(&debug, "debug", false, "Enable debug logs")
+	flag.BoolVar(&debug, "debug", false, "Log Proton API method, HTTP status and timing only")
+	requireEncryption := flag.Bool("require-encryption", false, "Refuse to send if any recipient has no usable OpenPGP key")
 	flag.StringVar(&apiEndpoint, "api-endpoint", defaultAPIEndpoint, "ProtonMail API endpoint")
 	flag.StringVar(&appVersion, "app-version", defaultAppVersion, "ProtonMail app version")
 
@@ -340,6 +317,12 @@ func main() {
 		err = runGroup(args)
 	case "endpoint":
 		err = runEndpoint(args)
+	case "doctor":
+		err = runDoctor(args)
+	case "metrics":
+		err = printMetrics(args)
+	case "bench":
+		err = runBenchmark(args)
 	case "auth":
 		authCmd.Parse(args)
 		username := authCmd.Arg(0)
@@ -601,54 +584,27 @@ func main() {
 		if err := mboxWriter.Close(); err != nil {
 			log.Fatal(err)
 		}
-	case "smtp":
-		addr := *smtpHost + ":" + *smtpPort
-		err = runServer(cmd, func(_ context.Context, m *auth.Manager) error {
-			return listenAndServeSMTP(addr, debug, m, tlsConfig)
-		})
-	case "imap":
-		addr := *imapHost + ":" + *imapPort
-		err = runServer(cmd, func(_ context.Context, m *auth.Manager) error {
-			return listenAndServeIMAP(addr, debug, m, events.NewManager(), tlsConfig)
-		})
-	case "carddav":
-		addr := *carddavHost + ":" + *carddavPort
-		err = runServer(cmd, func(_ context.Context, m *auth.Manager) error {
-			return listenAndServeCardDAV(addr, m, events.NewManager(), tlsConfig)
-		})
-	case "serve":
-		if access.Managed {
-			disabled := map[string]bool{"imap": *disableIMAP, "smtp": *disableSMTP, "carddav": *disableCardDAV}
-			healthAddr := ""
-			if *healthPort != "" {
-				healthAddr = net.JoinHostPort(*healthHost, *healthPort)
+	case "smtp", "imap", "carddav", "serve":
+		disabled := map[string]bool{"imap": *disableIMAP, "smtp": *disableSMTP, "carddav": *disableCardDAV}
+		if !access.Managed {
+			access.Endpoints = make(map[string]config.Endpoint)
+			for name, address := range map[string]string{
+				"imap": net.JoinHostPort(*imapHost, *imapPort), "smtp": net.JoinHostPort(*smtpHost, *smtpPort),
+				"carddav": net.JoinHostPort(*carddavHost, *carddavPort),
+			} {
+				if cmd == "serve" || cmd == name {
+					access.Endpoints[name] = config.Endpoint{Protocol: name, Address: address}
+				}
 			}
-			err = runServer(cmd, func(ctx context.Context, m *auth.Manager) error {
-				return serveManaged(ctx, access, disabled, healthAddr, debug, m, tlsConfig)
-			})
-			break
 		}
-		smtpAddr := *smtpHost + ":" + *smtpPort
-		imapAddr := *imapHost + ":" + *imapPort
-		carddavAddr := *carddavHost + ":" + *carddavPort
-
-		err = runServer(cmd, func(_ context.Context, m *auth.Manager) error {
-			eventsManager := events.NewManager()
-			done := make(chan error, 4)
-			if !*disableSMTP {
-				go func() { done <- listenAndServeSMTP(smtpAddr, debug, m, tlsConfig) }()
-			}
-			if !*disableIMAP {
-				go func() { done <- listenAndServeIMAP(imapAddr, debug, m, eventsManager, tlsConfig) }()
-			}
-			if !*disableCardDAV {
-				go func() { done <- listenAndServeCardDAV(carddavAddr, m, eventsManager, tlsConfig) }()
-			}
-			if *healthPort != "" {
-				healthAddr := *healthHost + ":" + *healthPort
-				go func() { done <- listenAndServeHealth(healthAddr) }()
-			}
-			return <-done
+		healthAddr := ""
+		if cmd == "serve" && *healthPort != "" {
+			healthAddr = net.JoinHostPort(*healthHost, *healthPort)
+		} else if cmd != "serve" {
+			disabled = nil // Standalone commands intentionally enable their protocol.
+		}
+		err = runServer(cmd, func(ctx context.Context, m *auth.Manager) error {
+			return serveConfigured(ctx, access, disabled, healthAddr, m, tlsConfig, *requireEncryption)
 		})
 	case "sendmail":
 		username := flag.Arg(1)
@@ -682,7 +638,11 @@ func main() {
 			log.Fatal(err)
 		}
 
-		err = smtpbackend.SendMail(c, u, privateKeys, addrs, rcpt, os.Stdin)
+		send := smtpbackend.SendMail
+		if *requireEncryption {
+			send = smtpbackend.SendEncryptedMail
+		}
+		err = send(c, u, privateKeys, addrs, rcpt, os.Stdin)
 		if err != nil {
 			log.Fatal(err)
 		}

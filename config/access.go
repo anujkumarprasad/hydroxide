@@ -12,7 +12,8 @@ import (
 	"go.etcd.io/bbolt"
 )
 
-// Access is the listener policy loaded at server startup.
+// Access is the saved listener and group policy. Bindings are set at startup;
+// running managed listeners can reload their membership and group assignments.
 type Access struct {
 	Managed   bool
 	Groups    map[string][]string

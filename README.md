@@ -77,7 +77,17 @@ Ports:
 - **IMAP:** `127.0.0.1:1143`
 - **SMTP:** `127.0.0.1:1025`
 - **CardDAV:** `127.0.0.1:8080`
-- **Health Check:** `http://127.0.0.1:8081/healthz`
+- **Health:** `http://127.0.0.1:8081/healthz` (process liveness) and `http://127.0.0.1:8081/readyz` (mail listeners ready)
+
+### Require encrypted outgoing mail
+
+By default, Hydroxide encrypts for recipients with a usable OpenPGP key but can fall back to ordinary delivery for recipients without one. To reject the entire message instead, start Hydroxide with:
+
+```bash
+./hydroxide -require-encryption -health-port 8081 serve
+```
+
+This applies to every SMTP listener in that process. It also works with `hydroxide -require-encryption sendmail ...`. If any recipient lacks a usable key, Hydroxide rejects the submission before creating a Proton draft or uploading attachments. The flag does not change incoming mail or hide mail metadata. Hydroxide still decrypts mail on the bridge, so use a VPS you trust.
 
 ---
 
@@ -112,7 +122,9 @@ Once the first endpoint is added, `serve` uses only the configured endpoints. It
 | Membership | `group add <group> <username>...`, `group remove <group> <username>...` |
 | Endpoints | `endpoint list`, `endpoint set-group <name> <group>`, `endpoint remove <name>` |
 
-**Restart `serve` after changing groups or endpoints.** Account removal is still live and disconnects that account. Group membership is separate: removing a saved account does not erase its memberships, so if you add the same username again, it can use those groups. Use `group remove` to revoke membership too.
+**Group membership and endpoint group assignments apply live**, usually within a second. Removing access disconnects the affected user's IMAP and SMTP sessions on those ports only; their other sessions stay connected. CardDAV checks access on each request. Adding a listener, switching between default and managed mode, or releasing a removed listener's port still requires a restart. A removed endpoint denies logins and disconnects existing sessions before the restart releases its port.
+
+Account removal is also live. Group membership is separate: removing a saved account does not erase its memberships, so adding the same username again restores its eligibility. Use `group remove` to revoke membership too.
 
 When containerized, run the management commands inside the Hydroxide container to use its persistent config volume. Add the desired ports to the Compose port mappings (or Podman pod) before restarting. For a port to be reachable outside the container, bind the endpoint to an appropriate container IP or `0.0.0.0`, not the container's `127.0.0.1`. Point each Roundcube instance at the IMAP/SMTP endpoints for its intended group.
 
@@ -180,7 +192,7 @@ mail.example.com {
 }
 ```
 
-The HTTPS site gets and renews the certificate used by the mail listeners. Its `OK` response confirms that Caddy is reachable, not that Hydroxide is healthy.
+The HTTPS site gets and renews the certificate used by the mail listeners. Its `OK` response confirms that Caddy is reachable, not that Hydroxide is healthy. On the VPS, use `hydroxide doctor` to check the bridge's listeners. `-debug` logs only Proton API methods, HTTP status, and timing—not raw mail traffic, JSON bodies, URLs, or headers. Treat ordinary application logs as private because they can still contain usernames and operational details.
 
 Validate and reload using the Layer 4 build. For a systemd installation named `caddy`, for example:
 
@@ -207,7 +219,15 @@ openssl s_client -connect mail.example.com:993 -servername mail.example.com -ver
 openssl s_client -connect mail.example.com:1123 -servername mail.example.com -verify_hostname mail.example.com -verify_return_error
 ```
 
-**Using account groups?** Point each public Caddy port at its matching Hydroxide [group-only endpoint](#account-groups-and-group-only-listeners). For example, if Alice's IMAP endpoint is `127.0.0.1:2143` and Bob's is `127.0.0.1:3143`, route public `993` to `2143` and a separate public port such as `1993` to `3143`. Repeat for SMTP as needed. Caddy selects the backend by port; Hydroxide checks group membership. Restart Hydroxide after changing its endpoint policy and reload Caddy after changing the Caddyfile.
+**Using account groups?** Point each public Caddy port at its matching Hydroxide [group-only endpoint](#account-groups-and-group-only-listeners). For example, if Alice's IMAP endpoint is `127.0.0.1:2143` and Bob's is `127.0.0.1:3143`, route public `993` to `2143` and a separate public port such as `1993` to `3143`. Repeat for SMTP as needed. Caddy selects the backend by port; Hydroxide checks group membership. Restart Hydroxide for changes to listener bindings, and reload Caddy only if the Caddyfile changes.
+
+### Diagnostics and load testing
+
+- `./hydroxide doctor` compares configured and active listeners and checks whether inactive addresses can bind. Run it with the service's config directory and permissions. `/readyz` checks local listener readiness; it does not test Proton or Caddy.
+- `./hydroxide metrics` reads aggregate IMAP/SMTP session counts, login and inbox-open timings, and Proton API failures via a private Unix socket. It includes no per-account labels or message data. Timing totals are in nanoseconds and counters reset on restart.
+- `./hydroxide bench -addr 127.0.0.1:1143 -n 20 -concurrency 2 alice` measures IMAP login and read-only inbox open, including p50, p95, and p99. It does not send or modify mail. You can pass multiple usernames to spread attempts across accounts; all must have access to the endpoint being tested. Use `-tls -addr mail.example.com:993` to test through Caddy. Plaintext benchmarking is restricted to loopback.
+
+Start with low concurrency. A benchmark against one warm account is not a capacity test for many active users; use representative accounts and compare the results with VPS resource usage and Proton API errors.
 
 ---
 

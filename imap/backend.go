@@ -3,12 +3,14 @@ package imap
 import (
 	"errors"
 	"sync"
+	"time"
 
 	"github.com/emersion/go-imap"
 	imapbackend "github.com/emersion/go-imap/backend"
 
 	"github.com/emersion/hydroxide/auth"
 	"github.com/emersion/hydroxide/events"
+	"github.com/emersion/hydroxide/metrics"
 )
 
 var errNotYetImplemented = errors.New("not yet implemented")
@@ -21,10 +23,20 @@ type backend struct {
 
 	sync.Mutex // protects everything below
 
-	users map[string]*user
+	users     map[string]*user
+	userLocks sync.Map // username -> *sync.Mutex; only authenticated users reach this map
 }
 
-func (be *backend) Login(info *imap.ConnInfo, username, password string) (imapbackend.User, error) {
+func (be *backend) lockUser(username string) func() {
+	lock, _ := be.userLocks.LoadOrStore(username, new(sync.Mutex))
+	mu := lock.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
+func (be *backend) Login(info *imap.ConnInfo, username, password string) (_ imapbackend.User, err error) {
+	start := time.Now()
+	defer func() { metrics.IMAPLogin.Observe(start, err != nil) }()
 	if be.listener != nil && !be.listener.allows(info, username) {
 		return nil, auth.ErrUnauthorized
 	}
@@ -38,7 +50,10 @@ func (be *backend) Login(info *imap.ConnInfo, username, password string) (imapba
 		return nil, err
 	}
 	if be.listener != nil {
-		be.listener.watch(info, c.Context.Done())
+		if !be.listener.watch(info, username, c.Context.Done()) {
+			_ = u.Logout()
+			return nil, auth.ErrUnauthorized
+		}
 	}
 	return u, nil
 }

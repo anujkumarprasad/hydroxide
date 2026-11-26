@@ -96,7 +96,7 @@ func runGroup(args []string) error {
 		}
 		return nil
 	})
-	return reportPolicyChange(err)
+	return reportPolicyChange(err, "Running group-only listeners apply membership changes automatically.")
 }
 
 func runEndpoint(args []string) error {
@@ -152,12 +152,19 @@ func runEndpoint(args []string) error {
 		}
 		return nil
 	})
-	return reportPolicyChange(err)
+	switch args[0] {
+	case "set-group":
+		return reportPolicyChange(err, "Running group-only listeners apply group changes automatically.")
+	case "remove":
+		return reportPolicyChange(err, "Running group-only listeners revoke access automatically; restart to release the port.")
+	default:
+		return reportPolicyChange(err, "Restart Hydroxide to apply listener binding changes.")
+	}
 }
 
-func reportPolicyChange(err error) error {
+func reportPolicyChange(err error, message string) error {
 	if err == nil {
-		fmt.Println("Saved. Restart Hydroxide to apply listener and group changes.")
+		fmt.Println("Saved.", message)
 	}
 	return err
 }

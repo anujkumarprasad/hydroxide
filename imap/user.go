@@ -93,12 +93,13 @@ func (u *user) getMessage(apiID string) (*protonmail.Message, error) {
 }
 
 func getUser(be *backend, username string, c *protonmail.Client, privateKeys openpgp.EntityList) (*user, error) {
-	// TODO: logging a user in may take some time, find a way not to lock all
-	// other logins during this time
+	unlock := be.lockUser(username)
+	defer unlock()
 	be.Lock()
-	defer be.Unlock()
+	u := be.users[username]
+	be.Unlock()
 
-	if u, ok := be.users[username]; ok {
+	if u != nil {
 		if u.c != c {
 			return nil, errors.New("previous login is disconnecting; try again")
 		}
@@ -112,7 +113,9 @@ func getUser(be *backend, username string, c *protonmail.Client, privateKeys ope
 			return nil, err
 		}
 
+		be.Lock()
 		be.users[username] = u
+		be.Unlock()
 		return u, nil
 	}
 }
@@ -418,8 +421,8 @@ func (u *user) RenameMailbox(existingName, newName string) error {
 }
 
 func (u *user) Logout() error {
-	u.backend.Lock()
-	defer u.backend.Unlock()
+	unlock := u.backend.lockUser(u.username)
+	defer unlock()
 	u.Lock()
 	defer u.Unlock()
 
@@ -431,7 +434,9 @@ func (u *user) Logout() error {
 		return nil
 	}
 
+	u.backend.Lock()
 	delete(u.backend.users, u.username)
+	u.backend.Unlock()
 
 	close(u.done)
 

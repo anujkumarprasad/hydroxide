@@ -3,6 +3,7 @@ package database
 import (
 	"encoding/json"
 	"errors"
+	"time"
 
 	bolt "go.etcd.io/bbolt"
 
@@ -288,11 +289,10 @@ func Open(filename string) (*User, error) {
 		return nil, err
 	}
 
-	db, err := bolt.Open(p, 0700, nil)
+	db, err := bolt.Open(p, 0700, &bolt.Options{Timeout: 3 * time.Second})
 	if err != nil {
 		return nil, err
 	}
 
 	return &User{db}, nil
 }
-
