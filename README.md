@@ -118,6 +118,99 @@ When containerized, run the management commands inside the Hydroxide container t
 
 ---
 
+## Production setup with Caddy
+
+Caddy terminates TLS on public ports `993` (IMAP) and `1123` (SMTP submission) and forwards to Hydroxide over localhost. This guide assumes both services run on the same publicly reachable VPS. A small VPS is enough for personal use. Replace `mail.example.com` everywhere with a hostname you control.
+
+### 1. Prepare the host
+
+- Point your hostname's DNS `A` record at the Caddy host. Only publish an `AAAA` record if the host is reachable over IPv6.
+- Allow inbound TCP `80` and `443` for Caddy's default ACME setup, and `993` and `1123` for mail clients. Do not expose Hydroxide's backend ports `1143` and `1025` publicly. No inbound port `25` or MX record is needed for this bridge; Proton still handles mail delivery.
+- Use a Caddy build with [`caddy-l4`](https://github.com/mholt/caddy-l4). Stock Caddy cannot proxy IMAP or SMTP with HTTP `reverse_proxy`. Build with `xcaddy build --with github.com/mholt/caddy-l4`, or install a Caddy build containing that module. Verify the binary used by your service with `caddy list-modules | grep '^layer4\.'`.
+
+### 2. Run Hydroxide on localhost
+
+Add accounts and run Hydroxide under the same service user and config directory. Keep Hydroxide running as a service (for example, with systemd or Compose). For a native install using the default listeners, replace `alice` with your Proton username:
+
+```bash
+./hydroxide account add alice
+./hydroxide -imap-host 127.0.0.1 -smtp-host 127.0.0.1 -disable-carddav serve
+```
+
+Do not pass Hydroxide's `-tls-cert` or `-tls-key` flags for this configuration: Caddy terminates TLS and expects a plaintext backend. If Hydroxide is in Docker and Caddy runs on the host, publish the backend ports only to host loopback, as the included Compose file does.
+
+### 3. Configure Caddy
+
+Add the following to your Caddyfile. If it already has a global options block, merge the settings into that block rather than creating a second one.
+
+```caddyfile
+{
+	auto_https ignore_loaded_certs
+
+	layer4 {
+		:1123 {
+			route {
+				tls {
+					connection_policy {
+						default_sni mail.example.com
+					}
+				}
+				proxy 127.0.0.1:1025
+			}
+		}
+
+		:993 {
+			route {
+				tls {
+					connection_policy {
+						default_sni mail.example.com
+					}
+				}
+				proxy 127.0.0.1:1143
+			}
+		}
+	}
+}
+
+mail.example.com {
+	tls force_automate {
+		issuer acme
+	}
+	respond "OK" 200
+}
+```
+
+The HTTPS site gets and renews the certificate used by the mail listeners. Its `OK` response confirms that Caddy is reachable, not that Hydroxide is healthy.
+
+Validate and reload using the Layer 4 build. For a systemd installation named `caddy`, for example:
+
+```bash
+caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+sudo systemctl reload caddy
+```
+
+If you just replaced the running Caddy binary with a Layer 4 build, restart the service instead of reloading it so the new binary takes effect.
+
+### 4. Connect and verify
+
+| Setting | IMAP | SMTP |
+| --- | --- | --- |
+| Server | `mail.example.com` | `mail.example.com` |
+| Port | `993` | `1123` |
+| Security | SSL/TLS (implicit TLS) | SSL/TLS (implicit TLS, not STARTTLS) |
+| Login | Exact Hydroxide username and bridge password | Same username and bridge password; authentication required |
+
+From a client machine, check the TLS certificates and look for the IMAP `* OK` and SMTP `220` greetings:
+
+```bash
+openssl s_client -connect mail.example.com:993 -servername mail.example.com -verify_hostname mail.example.com -verify_return_error
+openssl s_client -connect mail.example.com:1123 -servername mail.example.com -verify_hostname mail.example.com -verify_return_error
+```
+
+**Using account groups?** Point each public Caddy port at its matching Hydroxide [group-only endpoint](#account-groups-and-group-only-listeners). For example, if Alice's IMAP endpoint is `127.0.0.1:2143` and Bob's is `127.0.0.1:3143`, route public `993` to `2143` and a separate public port such as `1993` to `3143`. Repeat for SMTP as needed. Caddy selects the backend by port; Hydroxide checks group membership. Restart Hydroxide after changing its endpoint policy and reload Caddy after changing the Caddyfile.
+
+---
+
 ## 🐳 Docker Deployment
 
 Run Hydroxide and manage accounts inside its container so the commands use the same persistent volume as the server:
