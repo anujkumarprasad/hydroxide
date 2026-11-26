@@ -115,7 +115,7 @@ func printStatus() error {
 	return nil
 }
 
-func runServer(mode string, run func(*auth.Manager) error) error {
+func runServer(mode string, run func(context.Context, *auth.Manager) error) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	manager := auth.NewManager(newClient)
@@ -127,7 +127,7 @@ func runServer(mode string, run func(*auth.Manager) error) error {
 		defer l.Close()
 	}
 	done := make(chan error, 1)
-	go func() { done <- run(manager) }()
+	go func() { done <- run(ctx, manager) }()
 	select {
 	case err := <-done:
 		return err

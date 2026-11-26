@@ -81,6 +81,43 @@ Ports:
 
 ---
 
+## Account groups and group-only listeners
+
+One Hydroxide process can expose different ports or IPs to different accounts. A group can contain one account or many, and an account can belong to more than one group. Each endpoint is tied to exactly one group.
+
+```bash
+./hydroxide account add alice
+./hydroxide account add bob
+
+./hydroxide group create alice-only
+./hydroxide group add alice-only alice
+./hydroxide group create team
+./hydroxide group add team alice bob
+
+./hydroxide endpoint add alice-imap imap 127.0.0.1:2143 alice-only
+./hydroxide endpoint add alice-smtp smtp 127.0.0.1:2025 alice-only
+./hydroxide endpoint add team-imap imap 127.0.0.1:3143 team
+./hydroxide endpoint add team-smtp smtp 127.0.0.1:3025 team
+./hydroxide serve
+```
+
+Alice can use both sets of ports. Bob can use only `3143` (IMAP) and `3025` (SMTP); those first two ports reject his valid bridge credentials. For two single-user sets, put only Bob in the second group. `endpoint add` also accepts `carddav`. Use an IP assigned to your server to bind to a specific interface, or an IPv6 address such as `[::1]:2143`. For remote access, configure TLS or a VPN instead of exposing plaintext mail ports.
+
+Once the first endpoint is added, `serve` uses only the configured endpoints. It does not also open the default IMAP, SMTP, or CardDAV listeners, and the standalone `imap`, `smtp`, and `carddav` commands refuse to start. Removing the last endpoint does **not** re-enable the defaults. To restore the old setup, remove the endpoints, run `endpoint use-defaults`, then start `serve` again.
+
+| Manage | Commands |
+| --- | --- |
+| Accounts | `account list`, `account show <username>`, `account add <username>`, `account remove <username>` |
+| Groups | `group list`, `group show <group>`, `group create <group>`, `group delete <group>` |
+| Membership | `group add <group> <username>...`, `group remove <group> <username>...` |
+| Endpoints | `endpoint list`, `endpoint set-group <name> <group>`, `endpoint remove <name>` |
+
+**Restart `serve` after changing groups or endpoints.** Account removal is still live and disconnects that account. Group membership is separate: removing a saved account does not erase its memberships, so if you add the same username again, it can use those groups. Use `group remove` to revoke membership too.
+
+When containerized, run the management commands inside the Hydroxide container to use its persistent config volume. Add the desired ports to the Compose port mappings (or Podman pod) before restarting. For a port to be reachable outside the container, bind the endpoint to an appropriate container IP or `0.0.0.0`, not the container's `127.0.0.1`. Point each Roundcube instance at the IMAP/SMTP endpoints for its intended group.
+
+---
+
 ## 🐳 Docker Deployment
 
 Run Hydroxide and manage accounts inside its container so the commands use the same persistent volume as the server:

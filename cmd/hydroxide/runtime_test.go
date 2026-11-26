@@ -41,7 +41,8 @@ func TestAccountCLIHelper(t *testing.T) {
 	t.Fatal("missing command")
 }
 
-func TestLiveMultiAccountLogout(t *testing.T) {
+func isolatedTestConfig(t *testing.T) {
+	t.Helper()
 	// Keep the path short for Unix sockets.
 	dir, err := os.MkdirTemp("", "hydroxide-test-")
 	if err != nil {
@@ -49,16 +50,28 @@ func TestLiveMultiAccountLogout(t *testing.T) {
 	}
 	t.Cleanup(func() { os.RemoveAll(dir) })
 	t.Setenv("XDG_CONFIG_HOME", dir)
-	cli := func(args ...string) string {
-		t.Helper()
-		cmd := exec.Command(os.Args[0], append([]string{"-test.run=^TestAccountCLIHelper$", "--"}, args...)...)
-		cmd.Env = append(os.Environ(), "HYDROXIDE_TEST_CLI=1", "GORACE=atexit_sleep_ms=0")
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("%v: %v\n%s", args, err, out)
-		}
-		return string(out)
+}
+
+func testCLI(args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], append([]string{"-test.run=^TestAccountCLIHelper$", "--"}, args...)...)
+	cmd.Env = append(os.Environ(), "HYDROXIDE_TEST_CLI=1", "GORACE=atexit_sleep_ms=0")
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+func requireTestCLI(t *testing.T, args ...string) string {
+	t.Helper()
+	out, err := testCLI(args...)
+	if err != nil {
+		t.Fatalf("%v: %v\n%s", args, err, out)
 	}
+	return out
+}
+
+func newTestAPI(t *testing.T) func() *protonmail.Client {
+	t.Helper()
 	var keyBuf strings.Builder
 	entity, err := openpgp.NewEntity("Fixture", "", "fixture@example.test", nil)
 	if err != nil {
@@ -96,24 +109,29 @@ func TestLiveMultiAccountLogout(t *testing.T) {
 		}
 		json.NewEncoder(w).Encode(resp)
 	}))
-	defer api.Close()
+	t.Cleanup(api.Close)
+	return func() *protonmail.Client { return &protonmail.Client{RootURL: api.URL, HTTPClient: api.Client()} }
+}
 
-	add := func(name string) string {
-		t.Helper()
-		key, pass, err := auth.GeneratePassword()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := auth.EncryptAndSave(&auth.CachedAuth{Auth: protonmail.Auth{UID: name, RefreshToken: "refresh-" + name}}, name, key); err != nil {
-			t.Fatal(err)
-		}
-		return pass
+func addTestAccount(t *testing.T, name string) string {
+	t.Helper()
+	key, pass, err := auth.GeneratePassword()
+	if err != nil {
+		t.Fatal(err)
 	}
-	alicePass := add("alice")
-	if out := cli("status"); !strings.Contains(out, "alice — saved (no server status available)") {
+	if err := auth.EncryptAndSave(&auth.CachedAuth{Auth: protonmail.Auth{UID: name, RefreshToken: "refresh-" + name}}, name, key); err != nil {
+		t.Fatal(err)
+	}
+	return pass
+}
+
+func TestLiveMultiAccountLogout(t *testing.T) {
+	isolatedTestConfig(t)
+	alicePass := addTestAccount(t, "alice")
+	if out := requireTestCLI(t, "status"); !strings.Contains(out, "alice — saved (no server status available)") {
 		t.Fatalf("unexpected offline status: %s", out)
 	}
-	newClient := func() *protonmail.Client { return &protonmail.Client{RootURL: api.URL, HTTPClient: api.Client()} }
+	newClient := newTestAPI(t)
 	manager := auth.NewManager(newClient)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -174,14 +192,14 @@ func TestLiveMultiAccountLogout(t *testing.T) {
 		return c
 	}
 	aliceIMAP, aliceSMTP := loginIMAP("alice", alicePass), loginSMTP("alice", alicePass)
-	bobPass := add("bob") // Both servers are already running.
-	if out := cli("status"); !strings.Contains(out, "alice — serve: connected") || !strings.Contains(out, "bob — serve: saved") {
+	bobPass := addTestAccount(t, "bob") // Both servers are already running.
+	if out := requireTestCLI(t, "status"); !strings.Contains(out, "alice — serve: connected") || !strings.Contains(out, "bob — serve: saved") {
 		t.Fatalf("unexpected live status: %s", out)
 	}
 	bobIMAP, bobSMTP := loginIMAP("bob", bobPass), loginSMTP("bob", bobPass)
 	aliceIMAP.send("b IDLE")
 	aliceIMAP.expect("+")
-	cli("logout", "alice")
+	requireTestCLI(t, "logout", "alice")
 	aliceIMAP.expectDisconnect()
 	aliceSMTP.expectDisconnect()
 
@@ -189,7 +207,7 @@ func TestLiveMultiAccountLogout(t *testing.T) {
 	bobIMAP.expect("b OK")
 	bobSMTP.send("NOOP")
 	bobSMTP.expect("250 ")
-	if out := cli("status"); strings.Contains(out, "alice") || !strings.Contains(out, "bob — serve: connected") {
+	if out := requireTestCLI(t, "status"); strings.Contains(out, "alice") || !strings.Contains(out, "bob — serve: connected") {
 		t.Fatalf("unexpected status after logout: %s", out)
 	}
 	if _, _, err := auth.NewManager(newClient).Auth("alice", alicePass); err != auth.ErrUnauthorized {

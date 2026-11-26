@@ -272,6 +272,26 @@ type session struct {
 
 var ErrUnauthorized = errors.New("Invalid username or password")
 
+type Authenticator interface {
+	Auth(username, password string) (*protonmail.Client, openpgp.EntityList, error)
+}
+
+type restrictedAuth struct {
+	Authenticator
+	allow func(string) bool
+}
+
+func (r restrictedAuth) Auth(username, password string) (*protonmail.Client, openpgp.EntityList, error) {
+	if !r.allow(username) {
+		return nil, nil, ErrUnauthorized
+	}
+	return r.Authenticator.Auth(username, password)
+}
+
+func Restrict(a Authenticator, allow func(string) bool) Authenticator {
+	return restrictedAuth{Authenticator: a, allow: allow}
+}
+
 type Manager struct {
 	newClient    func() *protonmail.Client
 	authenticate func(*protonmail.Client, *CachedAuth, string) (openpgp.EntityList, error)

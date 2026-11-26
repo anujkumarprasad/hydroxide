@@ -122,6 +122,8 @@ podman exec hydroxide hydroxide logout <username>
 
 Run these commands in the Hydroxide container so they use the same `hydroxide-data` volume. Other accounts continue working; you don't need to restart the pod. Roundcube's web logout does not remove the saved account from Hydroxide.
 
+For one-user or group-only ports, see [Account groups and group-only listeners](README.md#account-groups-and-group-only-listeners). Run `group` and `endpoint` commands with `podman exec hydroxide hydroxide`, then restart Hydroxide to apply the policy. If an endpoint must be reachable from outside the pod, publish its port when creating the pod.
+
 ---
 
 ## 4. Everyday commands

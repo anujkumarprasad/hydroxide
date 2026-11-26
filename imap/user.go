@@ -246,7 +246,7 @@ func (u *user) initMailboxes() error {
 }
 
 func (u *user) Username() string {
-	return u.u.Name
+	return u.username
 }
 
 func isSystemLabel(labelID string) bool {
@@ -494,7 +494,7 @@ func (u *user) receiveEvents(updates chan<- imapbackend.Update, events <-chan *p
 					for labelID, seqNum := range seqNums {
 						if mbox := u.getMailboxByLabel(labelID); mbox != nil {
 							update := new(imapbackend.MailboxUpdate)
-							update.Update = imapbackend.NewUpdate(u.u.Name, mbox.name)
+							update.Update = imapbackend.NewUpdate(u.Username(), mbox.name)
 							update.MailboxStatus = imap.NewMailboxStatus(mbox.name, []imap.StatusItem{imap.StatusMessages})
 							update.MailboxStatus.Messages = seqNum
 							eventUpdates = append(eventUpdates, update)
@@ -511,7 +511,7 @@ func (u *user) receiveEvents(updates chan<- imapbackend.Update, events <-chan *p
 					for labelID, seqNum := range createdSeqNums {
 						if mbox := u.getMailboxByLabel(labelID); mbox != nil {
 							update := new(imapbackend.MailboxUpdate)
-							update.Update = imapbackend.NewUpdate(u.u.Name, mbox.name)
+							update.Update = imapbackend.NewUpdate(u.Username(), mbox.name)
 							update.MailboxStatus = imap.NewMailboxStatus(mbox.name, []imap.StatusItem{imap.StatusMessages})
 							update.MailboxStatus.Messages = seqNum
 							eventUpdates = append(eventUpdates, update)
@@ -520,7 +520,7 @@ func (u *user) receiveEvents(updates chan<- imapbackend.Update, events <-chan *p
 					for labelID, seqNum := range deletedSeqNums {
 						if mbox := u.getMailboxByLabel(labelID); mbox != nil {
 							update := new(imapbackend.ExpungeUpdate)
-							update.Update = imapbackend.NewUpdate(u.u.Name, mbox.name)
+							update.Update = imapbackend.NewUpdate(u.Username(), mbox.name)
 							update.SeqNum = seqNum
 							eventUpdates = append(eventUpdates, update)
 						}
@@ -547,7 +547,7 @@ func (u *user) receiveEvents(updates chan<- imapbackend.Update, events <-chan *p
 							}
 
 							update := new(imapbackend.MessageUpdate)
-							update.Update = imapbackend.NewUpdate(u.u.Name, mbox.name)
+							update.Update = imapbackend.NewUpdate(u.Username(), mbox.name)
 							update.Message = imap.NewMessage(seqNum, []imap.FetchItem{imap.FetchFlags})
 							update.Message.Flags = mbox.fetchFlags(msg)
 							eventUpdates = append(eventUpdates, update)
@@ -564,7 +564,7 @@ func (u *user) receiveEvents(updates chan<- imapbackend.Update, events <-chan *p
 					for labelID, seqNum := range seqNums {
 						if mbox := u.getMailboxByLabel(labelID); mbox != nil {
 							update := new(imapbackend.ExpungeUpdate)
-							update.Update = imapbackend.NewUpdate(u.u.Name, mbox.name)
+							update.Update = imapbackend.NewUpdate(u.Username(), mbox.name)
 							update.SeqNum = seqNum
 							eventUpdates = append(eventUpdates, update)
 						}

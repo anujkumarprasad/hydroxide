@@ -427,6 +427,9 @@ func (s *session) AuthMechanisms() []string {
 func (s *session) authPlain(username, password string) error {
 	c, privateKeys, err := s.be.sessions.Auth(username, password)
 	if err != nil {
+		if errors.Is(err, auth.ErrUnauthorized) {
+			return smtp.ErrAuthFailed
+		}
 		return err
 	}
 
@@ -505,13 +508,13 @@ func (s *session) Logout() error {
 }
 
 type backend struct {
-	sessions *auth.Manager
+	sessions auth.Authenticator
 }
 
 func (be *backend) NewSession(conn *smtp.Conn) (smtp.Session, error) {
 	return &session{be: be, conn: conn}, nil
 }
 
-func New(sessions *auth.Manager) smtp.Backend {
+func New(sessions auth.Authenticator) smtp.Backend {
 	return &backend{sessions}
 }

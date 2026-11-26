@@ -79,17 +79,21 @@ func askBridgePass() (string, error) {
 	return string(b), err
 }
 
-func listenAndServeSMTP(addr string, debug bool, authManager *auth.Manager, tlsConfig *tls.Config) error {
+func newSMTPServer(debug bool, authManager auth.Authenticator, tlsConfig *tls.Config) *smtp.Server {
 	be := smtpbackend.New(authManager)
 	s := smtp.NewServer(be)
-	s.Addr = addr
 	s.Domain = "localhost" // TODO: make this configurable
 	s.AllowInsecureAuth = tlsConfig == nil
 	s.TLSConfig = tlsConfig
 	if debug {
 		s.Debug = os.Stdout
 	}
+	return s
+}
 
+func listenAndServeSMTP(addr string, debug bool, authManager *auth.Manager, tlsConfig *tls.Config) error {
+	s := newSMTPServer(debug, authManager, tlsConfig)
+	s.Addr = addr
 	if s.TLSConfig != nil {
 		log.Println("SMTP server listening with TLS on", s.Addr)
 		return s.ListenAndServeTLS()
@@ -104,11 +108,14 @@ func listenAndServeIMAP(addr string, debug bool, authManager *auth.Manager, even
 	if err != nil {
 		return err
 	}
-	tracked := imapbackend.NewListener(tcp)
+	log.Println("IMAP server listening on", tcp.Addr())
+	return serveIMAP(imapbackend.NewListener(tcp), debug, authManager, eventsManager, tlsConfig)
+}
+
+func serveIMAP(tracked *imapbackend.Listener, debug bool, authManager *auth.Manager, eventsManager *events.Manager, tlsConfig *tls.Config) error {
 	var listener net.Listener = tracked
 	be := imapbackend.New(authManager, eventsManager, tracked)
 	s := imapserver.New(be)
-	s.Addr = addr
 	s.AllowInsecureAuth = tlsConfig == nil
 	s.TLSConfig = tlsConfig
 	if debug {
@@ -116,20 +123,16 @@ func listenAndServeIMAP(addr string, debug bool, authManager *auth.Manager, even
 	}
 
 	if s.TLSConfig != nil {
-		log.Println("IMAP server listening with TLS on", s.Addr)
 		listener = tls.NewListener(tracked, tlsConfig)
-	} else {
-		log.Println("IMAP server listening on", s.Addr)
 	}
 	return s.Serve(listener)
 }
 
-func listenAndServeCardDAV(addr string, authManager *auth.Manager, eventsManager *events.Manager, tlsConfig *tls.Config) error {
+func newCardDAVServer(authManager auth.Authenticator, eventsManager *events.Manager, tlsConfig *tls.Config) *http.Server {
 	var handlersMu sync.Mutex
 	handlers := make(map[*protonmail.Client]http.Handler)
 
-	s := &http.Server{
-		Addr:      addr,
+	return &http.Server{
 		TLSConfig: tlsConfig,
 		Handler: http.HandlerFunc(func(resp http.ResponseWriter, req *http.Request) {
 			resp.Header().Set("WWW-Authenticate", "Basic")
@@ -171,7 +174,11 @@ func listenAndServeCardDAV(addr string, authManager *auth.Manager, eventsManager
 			h.ServeHTTP(resp, req)
 		}),
 	}
+}
 
+func listenAndServeCardDAV(addr string, authManager *auth.Manager, eventsManager *events.Manager, tlsConfig *tls.Config) error {
+	s := newCardDAVServer(authManager, eventsManager, tlsConfig)
+	s.Addr = addr
 	if s.TLSConfig != nil {
 		log.Println("CardDAV server listening with TLS on", s.Addr)
 		return s.ListenAndServeTLS("", "")
@@ -203,11 +210,14 @@ func isMbox(br *bufio.Reader) (bool, error) {
 const usage = `usage: hydroxide [options...] <command>
 Commands:
 	auth <username>		Login to ProtonMail via hydroxide
+	account <action>	List, show, add, or remove accounts
 	carddav			Run hydroxide as a CardDAV server
+	endpoint <action>	Manage group-only listeners
 	export-secret-keys <username> Export secret keys
 	imap			Run hydroxide as an IMAP server
 	import-messages <username> [file]	Import messages
 	export-messages [options...] <username>	Export messages
+	group <action>		Manage account groups
 	logout <username>	Remove a saved login and disconnect its sessions
 	sendmail <username> -- <args...>	sendmail(1) interface
 	serve			Run all servers
@@ -296,9 +306,42 @@ func main() {
 	}
 
 	cmd := flag.Arg(0)
+	args := flag.Args()[min(1, flag.NArg()):]
+	if cmd == "account" {
+		switch {
+		case len(args) == 1 && args[0] == "list":
+			cmd, args = "status", nil
+		case len(args) == 2 && args[0] == "show":
+			if err := showAccount(args[1]); err != nil {
+				log.Fatal(err)
+			}
+			return
+		case len(args) == 2 && args[0] == "add":
+			cmd, args = "auth", args[1:]
+		case len(args) == 2 && args[0] == "remove":
+			cmd, args = "logout", args[1:]
+		default:
+			log.Fatal(accountUsage)
+		}
+	}
+	var access *config.Access
 	switch cmd {
+	case "serve", "smtp", "imap", "carddav":
+		access, err = config.LoadAccess()
+		if err != nil {
+			log.Fatal(err)
+		}
+		if access.Managed && cmd != "serve" {
+			log.Fatal("group-only listeners are configured; run hydroxide serve")
+		}
+	}
+	switch cmd {
+	case "group":
+		err = runGroup(args)
+	case "endpoint":
+		err = runEndpoint(args)
 	case "auth":
-		authCmd.Parse(flag.Args()[1:])
+		authCmd.Parse(args)
 		username := authCmd.Arg(0)
 		if username == "" {
 			log.Fatal("usage: hydroxide auth <username>")
@@ -430,10 +473,10 @@ func main() {
 
 		fmt.Println("Bridge password:", bridgePassword)
 	case "logout":
-		if flag.NArg() != 2 || flag.Arg(1) == "" {
+		if len(args) != 1 || args[0] == "" {
 			log.Fatal("usage: hydroxide logout <username>")
 		}
-		username := flag.Arg(1)
+		username := args[0]
 		if err := auth.RemoveUser(username); err != nil {
 			log.Fatal(err)
 		}
@@ -560,25 +603,36 @@ func main() {
 		}
 	case "smtp":
 		addr := *smtpHost + ":" + *smtpPort
-		err = runServer(cmd, func(m *auth.Manager) error {
+		err = runServer(cmd, func(_ context.Context, m *auth.Manager) error {
 			return listenAndServeSMTP(addr, debug, m, tlsConfig)
 		})
 	case "imap":
 		addr := *imapHost + ":" + *imapPort
-		err = runServer(cmd, func(m *auth.Manager) error {
+		err = runServer(cmd, func(_ context.Context, m *auth.Manager) error {
 			return listenAndServeIMAP(addr, debug, m, events.NewManager(), tlsConfig)
 		})
 	case "carddav":
 		addr := *carddavHost + ":" + *carddavPort
-		err = runServer(cmd, func(m *auth.Manager) error {
+		err = runServer(cmd, func(_ context.Context, m *auth.Manager) error {
 			return listenAndServeCardDAV(addr, m, events.NewManager(), tlsConfig)
 		})
 	case "serve":
+		if access.Managed {
+			disabled := map[string]bool{"imap": *disableIMAP, "smtp": *disableSMTP, "carddav": *disableCardDAV}
+			healthAddr := ""
+			if *healthPort != "" {
+				healthAddr = net.JoinHostPort(*healthHost, *healthPort)
+			}
+			err = runServer(cmd, func(ctx context.Context, m *auth.Manager) error {
+				return serveManaged(ctx, access, disabled, healthAddr, debug, m, tlsConfig)
+			})
+			break
+		}
 		smtpAddr := *smtpHost + ":" + *smtpPort
 		imapAddr := *imapHost + ":" + *imapPort
 		carddavAddr := *carddavHost + ":" + *carddavPort
 
-		err = runServer(cmd, func(m *auth.Manager) error {
+		err = runServer(cmd, func(_ context.Context, m *auth.Manager) error {
 			eventsManager := events.NewManager()
 			done := make(chan error, 4)
 			if !*disableSMTP {
