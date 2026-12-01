@@ -233,6 +233,8 @@ It is Podman's tiny auto-generated infra ("pause") container image. It holds the
 
 ## 6. Data locations
 
+The `hydroxide-data` volume is mounted at `/root/.config/hydroxide` inside the container. Reuse that volume when upgrading, or move the whole volume to migrate the bridge and keep your existing bridge passwords. See [config location and upgrades](README.md#config-location-and-upgrades).
+
 | Volume | Contents |
 | --- | --- |
 | `hydroxide-data` | Encrypted Proton auth cache, BoltDB state, UID validity |

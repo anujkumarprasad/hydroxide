@@ -4,6 +4,8 @@
 
 Get the [latest release](https://github.com/anujkumarprasad/hydroxide/releases/latest) for Linux x86-64 or ARM64, with SHA-256 checksums.
 
+> **Upgrading or moving Hydroxide?** Keep your [config directory](#config-location-and-upgrades) to reuse your saved accounts and existing bridge passwords.
+
 An enhanced, high-performance, open-source ProtonMail bridge for headless and self-hosted environments. Translates standard protocols (**IMAP**, **SMTP**, and **CardDAV**) into ProtonMail API requests without requiring a paid Proton subscription or a desktop GUI.
 
 ---
@@ -63,7 +65,7 @@ go build -o hydroxide ./cmd/hydroxide
 
 A unique **Bridge Password** will be generated. Save this password for your email client.
 
-The bridge password is **not tied to a client device**. Use the same Hydroxide username and bridge password from another device that can reach the same bridge over TLS or a trusted VPN. The default `127.0.0.1` listeners are only reachable on the host. If you set up a separate bridge with a fresh config directory or volume, run `account add` there to generate a new password. If you move the existing Hydroxide config or volume instead, the saved login moves with it and the same bridge password still works. Treat that data as sensitive and stop the old instance before moving it.
+The bridge password is **not tied to a client device**. Use the same Hydroxide username and bridge password from another device that can reach the same bridge over TLS or a trusted VPN. The default `127.0.0.1` listeners are only reachable on the host.
 
 Repeat `auth` with a different username to add another account. Each account gets its own bridge password and uses the same IMAP and SMTP ports. You can add an account while Hydroxide is running.
 
@@ -86,6 +88,17 @@ Ports:
 - **SMTP:** `127.0.0.1:1025`
 - **CardDAV:** `127.0.0.1:8080`
 - **Health:** `http://127.0.0.1:8081/healthz` (process liveness) and `http://127.0.0.1:8081/readyz` (mail listeners ready)
+
+### Config location and upgrades
+
+| Installation | Config location |
+| --- | --- |
+| Native Linux | `~/.config/hydroxide` by default, or `$XDG_CONFIG_HOME/hydroxide` if set |
+| Podman or Docker | The `hydroxide-data` volume, mounted at `/root/.config/hydroxide` inside the container |
+
+- **Upgrade on the same machine:** Stop Hydroxide, back up the config directory, replace the binary, and restart under the same user with the same config and flags. For containers, recreate the Hydroxide container with the new image and reattach the same volume.
+- **Move to another machine:** Stop the old bridge and copy the whole config directory or volume, not just `auth.json`. Your saved accounts and bridge passwords move with it. Keep the backup private.
+- **Start with a fresh config:** Run `account add` to generate a new bridge password. No need to do this when reusing an existing config.
 
 ### Require encrypted outgoing mail
 
