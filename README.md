@@ -53,7 +53,7 @@ go build -o hydroxide ./cmd/hydroxide
 ```bash
 ./hydroxide auth <your_proton_username>
 ```
-*If Proton triggers CAPTCHA verification, open the printed link in your browser, complete the puzzle, and press `[ENTER]` in the terminal.*
+*If Proton requires a CAPTCHA, open the printed link, complete it, and press Enter in the same terminal. If Proton then offers email or SMS ownership verification, choose one of the listed methods and enter the code Proton sends. Do not share verification links or codes.*
 
 A unique **Bridge Password** will be generated. Save this password for your email client.
 

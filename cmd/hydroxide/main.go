@@ -12,7 +12,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"strings"
 	"sync"
 	"time"
 
@@ -355,44 +354,9 @@ func main() {
 				log.Fatal(err)
 			}
 
-			a, err = c.Auth(username, loginPassword, authInfo)
+			a, err = verifyInteractively(c, username, loginPassword, authInfo)
 			if err != nil {
-				if apiErr, ok := err.(*protonmail.APIError); ok && apiErr.Code == 9001 {
-					fmt.Fprintln(os.Stderr, "\n=================================================================")
-					fmt.Fprintln(os.Stderr, "⚠️  ProtonMail Security Verification Required (CAPTCHA / Anti-Bot)")
-					fmt.Fprintln(os.Stderr, "=================================================================")
-					token, _ := apiErr.Details["HumanVerificationToken"].(string)
-					methodsStr := "captcha"
-					if rawMethods, ok := apiErr.Details["HumanVerificationMethods"].([]interface{}); ok && len(rawMethods) > 0 {
-						var mList []string
-						for _, m := range rawMethods {
-							if s, ok := m.(string); ok {
-								mList = append(mList, s)
-							}
-						}
-						if len(mList) > 0 {
-							methodsStr = strings.Join(mList, ",")
-						}
-					}
-					if token != "" {
-						fmt.Fprintf(os.Stderr, "Please complete the verification in your browser:\n👉 https://verify.proton.me/?methods=%s&token=%s\n\n", methodsStr, token)
-						fmt.Fprintln(os.Stderr, "1. Open the URL above in your browser.")
-						fmt.Fprintln(os.Stderr, "2. Complete the CAPTCHA until you see 'Verification completed'.")
-						fmt.Fprint(os.Stderr, "3. Press [ENTER] here once completed to continue...")
-						bufio.NewReader(os.Stdin).ReadString('\n')
-
-						fmt.Fprintln(os.Stderr, "\nVerifying and completing login...")
-						a, err = c.AuthWithVerification(username, loginPassword, authInfo, token, "captcha")
-						if err != nil {
-							log.Fatal(err)
-						}
-					} else {
-						fmt.Fprintf(os.Stderr, "Please log into Proton Mail in your web browser from this network to clear the challenge:\n👉 https://mail.proton.me\n\n")
-						log.Fatal(err)
-					}
-				} else {
-					log.Fatal(err)
-				}
+				log.Fatal(err)
 			}
 
 			if a.TwoFactor.Enabled != 0 {
@@ -400,12 +364,11 @@ func main() {
 					log.Fatal("Only TOTP is supported as a 2FA method")
 				}
 
-				scanner := bufio.NewScanner(os.Stdin)
-				fmt.Printf("2FA TOTP code: ")
-				scanner.Scan()
-				code := scanner.Text()
-
-				scope, err := c.AuthTOTP(code)
+				code, err := askPass("2FA TOTP code")
+				if err != nil {
+					log.Fatal(err)
+				}
+				scope, err := c.AuthTOTP(string(code))
 				if err != nil {
 					log.Fatal(err)
 				}

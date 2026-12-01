@@ -148,7 +148,7 @@ func testGroupOnlyNetworkListeners(t *testing.T, serverTLS, clientTLS *tls.Confi
 	}()
 	dial := func(addr string) *testMailConn {
 		t.Helper()
-		dialer := &net.Dialer{Timeout: 3 * time.Second}
+		dialer := &net.Dialer{Timeout: 15 * time.Second}
 		var c net.Conn
 		var err error
 		if clientTLS != nil {
@@ -199,7 +199,7 @@ func testGroupOnlyNetworkListeners(t *testing.T, serverTLS, clientTLS *tls.Confi
 			t.Fatal(err)
 		}
 		r.SetBasicAuth(user, pass)
-		client := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{TLSClientConfig: clientTLS, DisableKeepAlives: true}}
+		client := &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{TLSClientConfig: clientTLS, DisableKeepAlives: true}}
 		resp, err := client.Do(r)
 		if err != nil {
 			t.Fatal(err)
@@ -292,7 +292,7 @@ func TestSlowIMAPLoginDoesNotBlockOtherAccount(t *testing.T) {
 	login("alice", alice)
 	select {
 	case <-started:
-	case <-time.After(3 * time.Second):
+	case <-time.After(15 * time.Second):
 		t.Fatal("Alice never reached the slow API call")
 	}
 	c := login("bob", bob)

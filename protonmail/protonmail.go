@@ -11,7 +11,6 @@ import (
 	"log"
 	"net/http"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -26,7 +25,12 @@ const headerAPIVersion = "X-Pm-Apiversion"
 
 // Use the default transport's connection pool, but bound the complete request,
 // including reading the body. Callers may supply their own HTTPClient.
-var defaultHTTPClient = &http.Client{Timeout: 45 * time.Second}
+var defaultHTTPClient = &http.Client{
+	Timeout: 45 * time.Second,
+	// Never forward API request bodies or custom authentication headers
+	// to a redirect destination.
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
 
 type resp struct {
 	Code int
@@ -60,27 +64,10 @@ type maybeError interface {
 }
 
 func (err *APIError) Error() string {
-	msg := fmt.Sprintf("[%v] %v", err.Code, err.Message)
 	if err.Code == 9001 {
-		methodsStr := "captcha"
-		if rawMethods, ok := err.Details["HumanVerificationMethods"].([]interface{}); ok && len(rawMethods) > 0 {
-			var mList []string
-			for _, m := range rawMethods {
-				if s, ok := m.(string); ok {
-					mList = append(mList, s)
-				}
-			}
-			if len(mList) > 0 {
-				methodsStr = strings.Join(mList, ",")
-			}
-		}
-		if token, ok := err.Details["HumanVerificationToken"].(string); ok && token != "" {
-			msg += fmt.Sprintf("\nVerification URL: https://verify.proton.me/?methods=%s&token=%s", methodsStr, token)
-		} else {
-			msg += "\nVerification URL: https://mail.proton.me"
-		}
+		return "[9001] Human verification required"
 	}
-	return msg
+	return fmt.Sprintf("[%v] %v", err.Code, err.Message)
 }
 
 type Timestamp int64
@@ -233,6 +220,10 @@ func (c *Client) doJSON(req *http.Request, respData interface{}) error {
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		metrics.ProtonJSONErrors.Add(1)
+		return fmt.Errorf("unexpected Proton API redirect (HTTP %d)", resp.StatusCode)
+	}
 
 	if err := json.NewDecoder(resp.Body).Decode(respData); err != nil {
 		metrics.ProtonJSONErrors.Add(1)

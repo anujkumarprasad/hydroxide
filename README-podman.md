@@ -36,6 +36,8 @@ Only needed if you removed the pod/containers. Run these from the repository dir
 
 ### 2.1 Build the Hydroxide image
 
+From the repository root, build the image tagged `localhost/hydroxide:latest`. If a Hydroxide container already exists, building a new image does not upgrade that container: recreate only the Hydroxide container with the new image and the same `hydroxide-data` volume. Keep the Roundcube volumes and pod.
+
 ```bash
 podman build -t hydroxide:latest .
 ```
@@ -100,8 +102,10 @@ podman exec -it hydroxide hydroxide auth <your_proton_username>
 ```
 
 - Enter your Proton account password.
-- If Proton asks for human verification, open the printed URL in a browser, solve it, then press **Enter** here.
+- If Proton asks for a CAPTCHA, open the newly printed URL in a browser, complete it, then press **Enter** in the same terminal. If Proton follows up with ownership verification, type `ownership-email` or `ownership-sms` from the options shown and enter the code Proton sends. The terminal does not echo the code.
 - A **Bridge password** is printed. Save it.
+
+Do not share verification URLs, one-time codes, or bridge passwords. If you quit the command, start again and use the new challenge, not an old link.
 
 Now open http://127.0.0.1:8000 and log in with:
 
@@ -128,6 +132,33 @@ For one-user or group-only ports, see [Account groups and group-only listeners](
 
 ## 4. Everyday commands
 
+Run one command from your host with `podman exec hydroxide hydroxide <command>`. The first `hydroxide` is the container name; the second is the executable inside it. Use `-it` for commands that prompt for a password, such as `account add` and `bench`.
+
+```bash
+podman exec hydroxide hydroxide account list
+podman exec hydroxide hydroxide account show alice
+podman exec hydroxide hydroxide doctor
+podman exec hydroxide hydroxide metrics
+podman exec hydroxide hydroxide group list
+podman exec hydroxide hydroxide endpoint list
+
+# Open a shell inside Hydroxide; type exit to return to the host.
+podman exec -it hydroxide sh
+```
+
+### Older bridge vs. current build
+
+| Area | Older bridge | Current build |
+| --- | --- | --- |
+| Accounts | `auth` and `status`; manual auth-cache edits to remove an account | `account list/show/add/remove` and live `logout` |
+| Port access | All saved accounts use the same listeners | Optional group-only IMAP, SMTP, and CardDAV listeners |
+| Group changes | Not available | Membership updates revoke access on affected ports without a restart |
+| Outgoing encryption | OpenPGP when a key is available; ordinary delivery otherwise | Same default, with opt-in `-require-encryption` to refuse delivery without a usable key |
+| Debug and diagnostics | Raw debug traces and a liveness check | Debug logs omit raw mail traffic; `doctor`, `metrics`, `bench`, and `/readyz` |
+| Slow IMAP logins | Mailbox setup could block unrelated accounts | Per-account setup locks and bounded Proton API requests |
+
+Roundcube is still the webmail client. The Hydroxide upgrade does not change how you sign in to Roundcube or require moving existing volumes.
+
 ```bash
 # Live logs
 podman logs -f hydroxide
@@ -137,6 +168,7 @@ podman logs -f roundcube
 podman pod ps
 podman ps --filter pod=mail-pod
 curl -s http://127.0.0.1:8081/healthz
+curl -fsS http://127.0.0.1:8081/readyz
 
 # Stop / start the whole stack (data is preserved)
 podman pod stop mail-pod

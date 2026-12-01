@@ -1,7 +1,7 @@
 # Multi-stage Dockerfile for Hydroxide
 # Produces a minimal, low-resource container image (~15MB RAM runtime)
 
-FROM golang:1.24-alpine AS builder
+FROM golang:1.26.11-alpine AS builder
 
 RUN apk add --no-cache ca-certificates git
 

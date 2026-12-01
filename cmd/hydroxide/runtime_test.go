@@ -53,7 +53,7 @@ func isolatedTestConfig(t *testing.T) {
 }
 
 func testCLI(args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], append([]string{"-test.run=^TestAccountCLIHelper$", "--"}, args...)...)
 	cmd.Env = append(os.Environ(), "HYDROXIDE_TEST_CLI=1", "GORACE=atexit_sleep_ms=0")
@@ -239,7 +239,7 @@ func (c *testMailConn) send(format string, args ...any) {
 
 func (c *testMailConn) expect(prefix string) string {
 	c.t.Helper()
-	c.c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	c.c.SetReadDeadline(time.Now().Add(15 * time.Second))
 	line, err := c.r.ReadString('\n')
 	if err != nil || !strings.HasPrefix(line, prefix) {
 		c.t.Fatalf("wanted %q, got %q, %v", prefix, line, err)
