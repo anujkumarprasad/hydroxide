@@ -59,6 +59,8 @@ go build -o hydroxide ./cmd/hydroxide
 
 A unique **Bridge Password** will be generated. Save this password for your email client.
 
+The bridge password is **not tied to a client device**. Use the same Hydroxide username and bridge password from another device that can reach the same bridge over TLS or a trusted VPN. The default `127.0.0.1` listeners are only reachable on the host. If you set up a separate bridge with a fresh config directory or volume, run `account add` there to generate a new password. If you move the existing Hydroxide config or volume instead, the saved login moves with it and the same bridge password still works. Treat that data as sensitive and stop the old instance before moving it.
+
 Repeat `auth` with a different username to add another account. Each account gets its own bridge password and uses the same IMAP and SMTP ports. You can add an account while Hydroxide is running.
 
 ```bash

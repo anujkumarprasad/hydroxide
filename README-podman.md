@@ -115,6 +115,8 @@ Now open http://127.0.0.1:8000 and log in with:
 - **Username:** the exact value you passed to `hydroxide auth`
 - **Password:** the **bridge password** — *not* your Proton account password
 
+The password works from other devices connecting to this same bridge; it isn't device-specific. This pod publishes ports only to `127.0.0.1`. See the [Caddy TLS setup](README.md#production-setup-with-caddy) for remote mail clients. A separate installation with a fresh data volume needs its own `account add`.
+
 Check the login state any time with:
 
 ```bash
