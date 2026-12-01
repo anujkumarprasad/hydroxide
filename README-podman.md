@@ -59,11 +59,10 @@ podman pod create --name mail-pod --restart unless-stopped \
 podman volume create hydroxide-data
 
 podman run -d --name hydroxide --pod mail-pod \
-  -e HYDROXIDE_BRIDGE_PASS="${HYDROXIDE_BRIDGE_PASS:-}" \
   -v hydroxide-data:/root/.config/hydroxide \
-  --health-cmd 'wget -qO- http://127.0.0.1:8081/healthz' \
+  --health-cmd 'wget -qO- http://127.0.0.1:8081/readyz' \
   --health-interval 30s --health-timeout 5s --health-retries 3 --health-start-period 5s \
-  hydroxide:latest
+  localhost/hydroxide:latest
 ```
 
 ### 2.4 Start Roundcube
@@ -72,11 +71,13 @@ podman run -d --name hydroxide --pod mail-pod \
 podman volume create roundcube-db
 podman volume create roundcube-config
 
-# Map Roundcube's default "Junk" folder to Proton's "Spam" folder
-podman run --rm -i -v roundcube-config:/cfg alpine:3.21 \
-  sh -c 'cat > /cfg/10-hydroxide.php' <<'PHP'
+# Initialize a new config volume without overwriting an existing config.
+podman run --rm -i -v roundcube-config:/cfg docker.io/library/alpine:3.21 \
+  sh -c 'if [ ! -e /cfg/10-hydroxide.php ]; then cat > /cfg/10-hydroxide.php; fi' <<'PHP'
 <?php
 $config["junk_mbox"] = "Spam";
+$config["imap_cache"] = "db";
+$config["imap_cache_ttl"] = "5m";
 PHP
 
 podman run -d --name roundcube --pod mail-pod \
@@ -86,10 +87,11 @@ podman run -d --name roundcube --pod mail-pod \
   -e ROUNDCUBEMAIL_SMTP_PORT=1025 \
   -v roundcube-db:/var/roundcube/db \
   -v roundcube-config:/var/roundcube/config \
-  roundcube/roundcubemail:latest
+  docker.io/roundcube/roundcubemail:latest
 ```
 
 Roundcube uses the IMAP username and password for SMTP automatically (`smtp_user = %u`, `smtp_pass = %p`), so no extra mail config is required.
+The optional database index cache reduces repeat IMAP lookups. Leave full message caching off; it requires IMAP extensions Hydroxide doesn't advertise.
 
 ---
 
@@ -98,7 +100,8 @@ Roundcube uses the IMAP username and password for SMTP automatically (`smtp_user
 Hydroxide needs a one-time login. This stores an encrypted auth cache in the `hydroxide-data` volume.
 
 ```bash
-podman exec -it hydroxide hydroxide auth <your_proton_username>
+# Replace alice with your Proton username.
+podman exec -it hydroxide hydroxide account add alice
 ```
 
 - Enter your Proton account password.
@@ -121,7 +124,8 @@ podman exec hydroxide hydroxide status
 Repeat `auth` for each account. To remove just one from the running bridge, use:
 
 ```bash
-podman exec hydroxide hydroxide logout <username>
+# Replace alice with the account you intend to remove.
+podman exec hydroxide hydroxide account remove alice
 ```
 
 Run these commands in the Hydroxide container so they use the same `hydroxide-data` volume. Other accounts continue working; you don't need to restart the pod. Roundcube's web logout does not remove the saved account from Hydroxide.
@@ -169,28 +173,30 @@ podman pod ps
 podman ps --filter pod=mail-pod
 curl -s http://127.0.0.1:8081/healthz
 curl -fsS http://127.0.0.1:8081/readyz
+podman stats --no-stream hydroxide roundcube
 
 # Stop / start the whole stack (data is preserved)
 podman pod stop mail-pod
 podman pod start mail-pod
 
-# Stop every running Podman container
-podman ps -aq | xargs -r podman stop
 ```
 
-To remove the containers but keep all data:
+To remove just this pod and its containers but keep its named volumes:
 
 ```bash
+podman pod stop mail-pod
 podman pod rm mail-pod
 ```
 
-To also delete the data:
+**Destructive:** only run this if you also intend to permanently delete the saved accounts, configuration, and Roundcube data:
 
 ```bash
 podman volume rm hydroxide-data roundcube-db roundcube-config
 ```
 
 ---
+
+For a real mail delivery test from the host, see [Test IMAP and SMTP end to end](README.md#test-imap-and-smtp-end-to-end). Use `--imap-only` to test folders and drafts without sending another email.
 
 ## 5. Troubleshooting
 

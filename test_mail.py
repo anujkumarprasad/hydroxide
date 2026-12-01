@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-import sys
+import argparse
+import getpass
 import time
 import hashlib
 import imaplib
@@ -8,12 +9,13 @@ from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from email.mime.application import MIMEApplication
 import email
+import uuid
 
 IMAP_HOST = "127.0.0.1"
 IMAP_PORT = 1143
 SMTP_HOST = "127.0.0.1"
 SMTP_PORT = 1025
-USERNAME = "username"
+TIMEOUT = 45
 
 results = []
 
@@ -34,7 +36,8 @@ def log_header(title):
     print(f"\033[1m  {title}\033[0m")
     print("\033[94m" + "="*60 + "\033[0m\n")
 
-def run_comprehensive_suite(password, dest_email=None):
+def run_comprehensive_suite(username, password, from_email, dest_email):
+    results.clear()
     log_header("🚀 HYDROXIDE COMPREHENSIVE CLI TEST SUITE")
 
     # ----------------------------------------------------
@@ -44,17 +47,17 @@ def run_comprehensive_suite(password, dest_email=None):
     mail = None
     try:
         t0 = time.time()
-        mail = imaplib.IMAP4(IMAP_HOST, IMAP_PORT)
-        res, data = mail.login(USERNAME, password)
+        mail = imaplib.IMAP4(IMAP_HOST, IMAP_PORT, timeout=TIMEOUT)
+        res, data = mail.login(username, password)
         dur = round((time.time() - t0) * 1000, 1)
         if res == "OK":
-            record("IMAP Authentication", True, dur, "Logged in as " + USERNAME)
+            record("IMAP Authentication", True, dur, "Logged in as " + username)
         else:
             record("IMAP Authentication", False, dur, str(data))
-            return
+            return 1
     except Exception as e:
         record("IMAP Authentication", False, 0, str(e))
-        return
+        return 1
 
     # ----------------------------------------------------
     # 2. Mailbox Discovery
@@ -76,7 +79,7 @@ def run_comprehensive_suite(password, dest_email=None):
     # 3. Folder Lifecycle (Create, Rename, Subscribe, Delete)
     # ----------------------------------------------------
     print("\n▶ 3. Folder Lifecycle Management")
-    ts = int(time.time())
+    ts = uuid.uuid4().hex
     folder_a = f"Test_{ts}"
     folder_b = f"Test_Renamed_{ts}"
 
@@ -127,8 +130,8 @@ def run_comprehensive_suite(password, dest_email=None):
     attachment_filename = f"report_{ts}.dat"
 
     msg = MIMEMultipart()
-    msg["From"] = f"{USERNAME}@protonmail.com"
-    msg["To"] = f"{USERNAME}@protonmail.com"
+    msg["From"] = from_email
+    msg["To"] = from_email
     msg["Subject"] = f"Hydroxide CLI Test Message {ts}"
     msg["Date"] = email.utils.formatdate(localtime=True)
     msg.attach(MIMEText("This is an automated test message containing a binary attachment.", "plain"))
@@ -156,20 +159,27 @@ def run_comprehensive_suite(password, dest_email=None):
     # 5. Message Fetch, Body Structure & Attachment Download
     # ----------------------------------------------------
     print("\n▶ 5. Attachment Download & Checksum Verification")
+    target_uid = None
     if appended:
         try:
-            mail.select("Drafts")
-            res, data = mail.search(None, f'SUBJECT "Hydroxide CLI Test Message {ts}"')
-            msg_ids = data[0].split()
-            if msg_ids:
-                target_id = msg_ids[-1]
+            selected, _ = mail.select("Drafts")
+            if selected != "OK":
+                raise RuntimeError("Could not select Drafts")
+            res, data = mail.uid("SEARCH", None, f'SUBJECT "Hydroxide CLI Test Message {ts}"')
+            msg_ids = data[0].split() if res == "OK" and data and data[0] else []
+            if len(msg_ids) == 1 and msg_ids[0].isdigit():
+                target_uid = msg_ids[0]
                 t0 = time.time()
-                res, fetch_data = mail.fetch(target_id, "(RFC822)")
+                res, fetch_data = mail.uid("FETCH", target_uid, "(BODY.PEEK[])")
                 dur = round((time.time() - t0) * 1000, 1)
                 
                 downloaded_attachment = None
-                if res == "OK" and fetch_data[0]:
-                    parsed = email.message_from_bytes(fetch_data[0][1])
+                literal = next((part[1] for part in (fetch_data or []) if isinstance(part, tuple)), None)
+                if res == "OK" and literal is not None:
+                    parsed = email.message_from_bytes(literal)
+                    if parsed["Subject"] != msg["Subject"]:
+                        target_uid = None
+                        raise RuntimeError("Fetched draft does not match this test run")
                     for p in parsed.walk():
                         if p.get_filename() == attachment_filename:
                             downloaded_attachment = p.get_payload(decode=True)
@@ -186,41 +196,41 @@ def run_comprehensive_suite(password, dest_email=None):
                     else:
                         record("Download Attachment & Verify Integrity", False, dur, "Attachment part not found in MIME structure")
                 else:
-                    record("Download Attachment & Verify Integrity", False, dur, "Fetch failed: " + str(fetch_data))
+                    target_uid = None
+                    record("Download Attachment & Verify Integrity", False, dur, "Could not confirm the test draft")
             else:
-                record("Download Attachment & Verify Integrity", False, 0, "Could not find appended message in Drafts")
+                record("Download Attachment & Verify Integrity", False, 0, "Could not uniquely identify the appended draft")
         except Exception as e:
+            target_uid = None
             record("Download Attachment & Verify Integrity", False, 0, str(e))
+    else:
+        record("Download Attachment & Verify Integrity", False, 0, "Not run: append failed")
 
     # ----------------------------------------------------
     # 6. Message Flags (Mark as Read / Starred)
     # ----------------------------------------------------
     print("\n▶ 6. Message Flags (Read/Unread, Starred)")
     try:
-        mail.select("Drafts")
-        res, data = mail.search(None, "ALL")
-        all_ids = data[0].split()
-        if all_ids:
-            mid = all_ids[-1]
+        if target_uid:
             # Flag as \Seen
             t0 = time.time()
-            res, _ = mail.store(mid, "+FLAGS", "(\\Seen)")
+            res, _ = mail.uid("STORE", target_uid, "+FLAGS", "(\\Seen)")
             dur = round((time.time() - t0) * 1000, 1)
             record("Mark as Read (\\Seen)", res == "OK", dur)
 
             # Flag as \Flagged (starred)
             t0 = time.time()
-            res, _ = mail.store(mid, "+FLAGS", "(\\Flagged)")
+            res, _ = mail.uid("STORE", target_uid, "+FLAGS", "(\\Flagged)")
             dur = round((time.time() - t0) * 1000, 1)
             record("Star / Flag (\\Flagged)", res == "OK", dur)
 
             # Unflag
             t0 = time.time()
-            res, _ = mail.store(mid, "-FLAGS", "(\\Flagged)")
+            res, _ = mail.uid("STORE", target_uid, "-FLAGS", "(\\Flagged)")
             dur = round((time.time() - t0) * 1000, 1)
             record("Unstar (-\\Flagged)", res == "OK", dur)
         else:
-            record("Flags Test", True, 0, "No messages to flag (skipped)")
+            record("Flags Test", False, 0, "Not run: no verified test draft")
     except Exception as e:
         record("Flags Test", False, 0, str(e))
 
@@ -229,60 +239,30 @@ def run_comprehensive_suite(password, dest_email=None):
     # ----------------------------------------------------
     print("\n▶ 7. Message Deletion / Move to Trash")
     try:
-        mail.select("Drafts")
-        res, data = mail.search(None, f'SUBJECT "Hydroxide CLI Test Message {ts}"')
-        msg_ids = data[0].split()
-        if msg_ids:
-            mid = msg_ids[-1]
+        if target_uid:
             t0 = time.time()
-            res, _ = mail.copy(mid, "Trash")
+            # A single UID MOVE avoids expunging other messages marked Deleted.
+            res, _ = mail.uid("MOVE", target_uid, "Trash")
             dur = round((time.time() - t0) * 1000, 1)
             if res == "OK":
-                mail.store(mid, "+FLAGS", "(\\Deleted)")
-                mail.expunge()
-                record("Move to Trash / Deletion", True, dur, "Successfully moved to Trash without [2011] error")
+                record("Move to Trash / Deletion", True, dur, "Test draft moved to Trash")
             else:
                 record("Move to Trash / Deletion", False, dur, str(res))
         else:
-            record("Move to Trash / Deletion", True, 0, "No test message to delete")
+            record("Move to Trash / Deletion", False, 0, "Not run: no verified test draft")
     except Exception as e:
         record("Move to Trash / Deletion", False, 0, str(e))
 
     # ----------------------------------------------------
     # 8. SMTP Send with Attachment
     # ----------------------------------------------------
-    print("\n▶ 8. Outbound SMTP Send")
-    recipient = dest_email if dest_email else f"{USERNAME}@protonmail.com"
+    if dest_email is not None:
+        run_smtp_test(username, password, from_email, dest_email, ts)
+
     try:
-        t0 = time.time()
-        smtp = smtplib.SMTP(SMTP_HOST, SMTP_PORT)
-        res_code, _ = smtp.login(USERNAME, password)
-        dur = round((time.time() - t0) * 1000, 1)
-        if res_code in (235, 250):
-            record("SMTP Authentication", True, dur, f"Connected to {SMTP_HOST}:{SMTP_PORT}")
-
-            # Send outbound email
-            out_msg = MIMEMultipart()
-            out_msg["From"] = f"{USERNAME}@protonmail.com"
-            out_msg["To"] = recipient
-            out_msg["Subject"] = f"Hydroxide CLI SMTP Outbound Test - {ts}"
-            out_msg.attach(MIMEText("This message was sent via Hydroxide SMTP with an attachment.", "plain"))
-            
-            smtp_part = MIMEApplication(b"HELLO-WORLD-SMTP-ATTACHMENT-CONTENT\n", Name="hello.txt")
-            smtp_part["Content-Disposition"] = 'attachment; filename="hello.txt"'
-            out_msg.attach(smtp_part)
-
-            t0 = time.time()
-            smtp.send_message(out_msg)
-            dur = round((time.time() - t0) * 1000, 1)
-            record("SMTP Send with Attachment", True, dur, f"Dispatched to {recipient}")
-        else:
-            record("SMTP Authentication", False, dur, f"Code: {res_code}")
-        smtp.quit()
-    except Exception as e:
-        record("SMTP Send with Attachment", False, 0, str(e))
-
-    mail.logout()
+        mail.logout()
+    except (imaplib.IMAP4.error, OSError):
+        pass
 
     # ----------------------------------------------------
     # 9. Final Test Report Matrix
@@ -302,15 +282,54 @@ def run_comprehensive_suite(password, dest_email=None):
     score_color = "\033[92m" if passed_count == total_count else "\033[93m"
     print(f"\nTotal Tests: {total_count}  |  Passed: {score_color}{passed_count}\033[0m  |  Failed: {total_count - passed_count}")
     if passed_count == total_count:
-        print("\033[92m🎉 ALL HYDROXIDE FEATURES WORKING FLAWLESSLY!\033[0m\n")
+        print("\033[92mAll checks in this run passed.\033[0m\n")
+        if dest_email is not None:
+            print("Confirm SMTP delivery in the recipient's inbox.")
     else:
         print("\033[93m⚠ Some tests need attention. See logs above.\033[0m\n")
+    return 0 if passed_count == total_count else 1
+
+def run_smtp_test(username, password, from_email, recipient, run_id):
+    print("\n▶ 8. Outbound SMTP Send")
+    smtp = None
+    try:
+        t0 = time.time()
+        smtp = smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=TIMEOUT)
+        res_code, _ = smtp.login(username, password)
+        dur = round((time.time() - t0) * 1000, 1)
+        if res_code not in (235, 250):
+            record("SMTP Authentication", False, dur, f"Code: {res_code}")
+            return
+        record("SMTP Authentication", True, dur, f"Connected to {SMTP_HOST}:{SMTP_PORT}")
+
+        out_msg = MIMEMultipart()
+        out_msg["From"] = from_email
+        out_msg["To"] = recipient
+        out_msg["Subject"] = f"Hydroxide CLI SMTP Outbound Test - {run_id}"
+        out_msg.attach(MIMEText("This message was sent via Hydroxide SMTP with an attachment.", "plain"))
+
+        smtp_part = MIMEApplication(b"HELLO-WORLD-SMTP-ATTACHMENT-CONTENT\n", Name="hello.txt")
+        smtp_part["Content-Disposition"] = 'attachment; filename="hello.txt"'
+        out_msg.attach(smtp_part)
+
+        t0 = time.time()
+        smtp.send_message(out_msg)
+        dur = round((time.time() - t0) * 1000, 1)
+        record("SMTP Send with Attachment", True, dur, f"SMTP accepted '{out_msg['Subject']}' for {recipient}")
+    except Exception as e:
+        record("SMTP Send with Attachment", False, 0, str(e))
+    finally:
+        if smtp is not None:
+            smtp.close()
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("Usage: python3 test_mail.py <BRIDGE_PASSWORD> [RECIPIENT_EMAIL]")
-        sys.exit(1)
-    
-    pwd = sys.argv[1]
-    recip = sys.argv[2] if len(sys.argv) > 2 else None
-    run_comprehensive_suite(pwd, recip)
+    parser = argparse.ArgumentParser(description="Run live IMAP checks and send one real SMTP test message.")
+    parser.add_argument("--username", required=True, help="Exact Hydroxide account username")
+    parser.add_argument("--from-email", required=True, help="Full Proton email address for this account")
+    delivery = parser.add_mutually_exclusive_group()
+    delivery.add_argument("--to", help="Recipient address; defaults to --from-email (send to yourself)")
+    delivery.add_argument("--imap-only", action="store_true", help="Run IMAP checks without sending email")
+    args = parser.parse_args()
+    password = getpass.getpass("Bridge password: ")
+    recipient = None if args.imap_only else args.to or args.from_email
+    raise SystemExit(run_comprehensive_suite(args.username, password, args.from_email, recipient))

@@ -45,13 +45,15 @@ An enhanced, high-performance, open-source ProtonMail bridge for headless and se
 ## 🚀 Quick Start
 
 ### 1. Build
+Use Go 1.26.11 or newer.
+
 ```bash
 go build -o hydroxide ./cmd/hydroxide
 ```
 
 ### 2. Authenticate
 ```bash
-./hydroxide auth <your_proton_username>
+./hydroxide account add alice  # Replace alice with your Proton username.
 ```
 *If Proton requires a CAPTCHA, open the printed link, complete it, and press Enter in the same terminal. If Proton then offers email or SMS ownership verification, choose one of the listed methods and enter the code Proton sends. Do not share verification links or codes.*
 
@@ -61,7 +63,7 @@ Repeat `auth` with a different username to add another account. Each account get
 
 ```bash
 ./hydroxide status
-./hydroxide logout <username>
+./hydroxide account remove alice  # Only if you intend to remove this saved login.
 ```
 
 Use the exact username shown by `status`. A running server using the same config directory disconnects the removed account's IMAP and SMTP sessions automatically, usually within a second. Other accounts stay connected. Logout is local to Hydroxide: it does not revoke the Proton session or delete any mail.
@@ -261,15 +263,19 @@ Open `http://127.0.0.1:8000` and log in with the exact username passed to `auth`
 
 ---
 
-## 🧪 Comprehensive Autonomous Test Suite
+## Test IMAP and SMTP end to end
 
-A standalone test suite [`test_mail.py`](test_mail.py) is included to verify all IMAP and SMTP features:
+With Hydroxide running and your account added, run [`test_mail.py`](test_mail.py) from the host. Use your exact Hydroxide username and full Proton email address. This uses the default local IMAP (`1143`) and SMTP (`1025`) ports, including when published by the Podman pod.
 
 ```bash
-./test_mail.py "<YOUR_BRIDGE_PASSWORD>" [RECIPIENT_EMAIL]
+python3 test_mail.py --username alice --from-email alice@proton.me
 ```
 
-### Test Results Summary:
+Enter the **bridge password** at the hidden prompt. `--from-email` must be an address configured on that Proton account; use `--to` for a different recipient. The script creates a uniquely named test folder and draft, checks attachments and flags, moves the test draft to Trash, and sends **one real email** with `hello.txt` attached to yourself by default. Use `--imap-only` to skip sending.
+
+SMTP acceptance is not delivery confirmation. Look for the printed subject in the recipient’s inbox and verify `hello.txt` opens. A failed run can leave a test folder or draft behind. For code tests that don’t send real mail, run `go test ./...` in the repository root.
+
+### Example report from an earlier run
 
 ```
 ============================================================
@@ -295,7 +301,6 @@ SMTP Send with Attachment                  | PASS       | 3086.9ms  | Dispatched
 --------------------------------------------------------------------------------
 
 Total Tests: 14  |  Passed: 14  |  Failed: 0
-🎉 ALL HYDROXIDE FEATURES WORKING FLAWLESSLY!
 ```
 
 ---
