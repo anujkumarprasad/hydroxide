@@ -224,11 +224,7 @@ podman ps -a
 ```
 
 **Need remote/mobile access**
-All ports are bound to `127.0.0.1` for safety. Put a reverse proxy in front, or use the tunnel from the project README with the correct port:
-
-```bash
-itw 8000 --name mymail
-```
+All ports are bound to `127.0.0.1` for safety. For Roundcube, use an HTTPS reverse proxy in front of the webmail port `8000`. For remote IMAP and SMTP clients, see the [Caddy TLS guide](README.md#production-setup-with-caddy).
 
 **What is `localhost/podman-pause:5.4.2-...`?**
 It is Podman's tiny auto-generated infra ("pause") container image. It holds the pod's shared network namespace and does nothing else. Do not remove it manually; Podman manages it with the pod.

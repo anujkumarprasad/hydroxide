@@ -1,5 +1,9 @@
 # Hydroxide (Enhanced Edition)
 
+[![Download Hydroxide](https://img.shields.io/badge/Download-Hydroxide-2ea44f?style=for-the-badge&logo=github)](https://github.com/anujkumarprasad/hydroxide/releases/latest)
+
+Get the [latest release](https://github.com/anujkumarprasad/hydroxide/releases/latest) for Linux x86-64 or ARM64, with SHA-256 checksums.
+
 An enhanced, high-performance, open-source ProtonMail bridge for headless and self-hosted environments. Translates standard protocols (**IMAP**, **SMTP**, and **CardDAV**) into ProtonMail API requests without requiring a paid Proton subscription or a desktop GUI.
 
 ---
@@ -304,17 +308,6 @@ SMTP Send with Attachment                  | PASS       | 3086.9ms  | Dispatched
 
 Total Tests: 14  |  Passed: 14  |  Failed: 0
 ```
-
----
-
-## 🌐 Remote Access & Mobile Tunneling (`intotheweb.me`)
-
-To access your webmail securely from your phone or any external network without port forwarding:
-
-```bash
-itw 80 --name mymail
-```
-Open `https://mymail.intotheweb.me` on your phone browser (Chrome/Safari) and tap **Add to Home Screen** for a native mail experience.
 
 ---
 
